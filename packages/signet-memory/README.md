@@ -4,6 +4,8 @@ An optional DeepSeek Harness adapter for a [Signet](https://github.com/Signet-AI
 
 Installing or enabling this bundle does not contact Signet. The plugin registers no listener or tool until its config includes a daemon URL. Automatic recall and writes are separate opt-ins. It never installs, starts, or configures the daemon, and it never reads Signet's database.
 
+The optional catalog source is `https://chojiro.github.io/dsh-plugin-index/index.json`. DSH displays the exact Git commit and directory before installation.
+
 ## Configure
 
 Add a matching override to the profile's `cordis.patch.yml` after installing the bundle. This example enables read-only automatic recall. Replace the project value with one you have chosen in Signet.
