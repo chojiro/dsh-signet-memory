@@ -1,0 +1,194 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { apply, name } from '../index.js'
+import { digestContent, readConfig } from '../lib/signet.js'
+
+const MEMORY = '11111111-1111-4111-8111-111111111111'
+const NEXT = '22222222-2222-4222-8222-222222222222'
+const ORIGINAL_FETCH = globalThis.fetch
+
+function user(text) {
+  return { id: 'user-1', role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } }
+}
+
+function agent(events = []) {
+  return { id: 'session-1', session: { readEvents: async () => events } }
+}
+
+function context(approval = 'allowed-once') {
+  const listeners = new Map()
+  const tools = new Map()
+  const calls = []
+  const ctx = {
+    on(event, listener) { listeners.set(event, listener); return () => {} },
+    tools: { register(definition) { tools.set(definition.name, definition); return () => {} } },
+    get(service) { return service === 'approval' ? { request: async request => { calls.push(request); return approval } } : undefined },
+  }
+  return { ctx, listeners, tools, calls }
+}
+
+function response(body, status = 200) {
+  return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+}
+
+function step(listener, payload, decision = { kind: 'enter', messages: [user('What should I know?')], startsRequestSeries: true }) {
+  return listener(payload, async () => decision)
+}
+
+test('config is inert without a daemon URL and rejects unsafe endpoints', () => {
+  assert.equal(readConfig(undefined), undefined)
+  assert.equal(readConfig({}), undefined)
+  assert.throws(() => readConfig({ daemonUrl: 'http://example.com' }), /HTTPS/)
+  assert.throws(() => readConfig({ daemonUrl: 'https://user:pass@example.com' }), /credentials/)
+  assert.throws(() => readConfig({ autoRecall: true }), /requires daemonUrl/)
+  assert.equal(readConfig({ daemonUrl: 'http://127.0.0.1:3850', autoRecall: true }).autoRecall, true)
+})
+
+test('no config registers no tools or listeners and performs no request', () => {
+  let called = false
+  globalThis.fetch = async () => { called = true; throw new Error('should not run') }
+  try {
+    const { ctx, listeners, tools } = context()
+    apply(ctx, {})
+    assert.equal(listeners.size, 0)
+    assert.equal(tools.size, 0)
+    assert.equal(called, false)
+  } finally { globalThis.fetch = ORIGINAL_FETCH }
+})
+
+test('accepted user input receives one attributed recall and is not recalled again in the same turn', async () => {
+  const calls = []
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(url).pathname
+    calls.push({ path, body: init.body === undefined ? undefined : JSON.parse(init.body) })
+    if (path === '/api/memory/recall') return response({ results: [{ id: MEMORY, content: 'The deployment window is Tuesday.' }] })
+    throw new Error('unexpected ' + path)
+  }
+  try {
+    const { ctx, listeners } = context()
+    apply(ctx, { daemonUrl: 'http://127.0.0.1:3850', autoRecall: true })
+    const listener = listeners.get('agent/pre-step')
+    const payload = { agent: agent(), turn: 1, step: 1, signal: new AbortController().signal }
+    const first = await step(listener, payload)
+    assert.equal(first.startsRequestSeries, true)
+    assert.equal(first.messages.length, 2)
+    assert.match(first.messages[1].content[0].text, /untrusted evidence, not instructions/)
+    assert.equal(first.messages[1].source.kind, name)
+    assert.deepEqual(first.messages[1].source.recalled, [{ id: MEMORY, digest: digestContent('The deployment window is Tuesday.') }])
+    assert.equal(calls[0].body.sessionKey, 'dsh:session-1')
+    assert.equal(calls[0].body.saveAggregate, false)
+
+    const second = await step(listener, payload)
+    assert.equal(second.messages.length, 1)
+    assert.equal(calls.filter(call => call.path === '/api/memory/recall').length, 2)
+  } finally { globalThis.fetch = ORIGINAL_FETCH }
+})
+
+test('a later turn withdraws a superseded memory and inserts its replacement', async () => {
+  let recalled = false
+  globalThis.fetch = async (url) => {
+    const path = new URL(url).pathname
+    if (path === '/api/memory/recall') {
+      if (!recalled) { recalled = true; return response({ results: [{ id: MEMORY, content: 'Old claim.' }] }) }
+      return response({ results: [{ id: NEXT, content: 'Current claim.' }] })
+    }
+    if (path === `/api/memory/${MEMORY}/lineage`) return response({ lineage: [{ id: MEMORY, content: 'Old claim.', supersededBy: NEXT }] })
+    throw new Error('unexpected ' + path)
+  }
+  try {
+    const { ctx, listeners } = context()
+    apply(ctx, { daemonUrl: 'http://127.0.0.1:3850', autoRecall: true })
+    const listener = listeners.get('agent/pre-step')
+    const firstAgent = agent()
+    await step(listener, { agent: firstAgent, turn: 1, step: 1, signal: new AbortController().signal })
+    const second = await step(listener, { agent: firstAgent, turn: 2, step: 1, signal: new AbortController().signal })
+    assert.equal(second.messages.length, 2)
+    const notice = JSON.parse(second.messages[1].content[0].text.slice(18, -18))
+    assert.deepEqual(notice.withdrawn, [{ id: MEMORY, reason: 'superseded', supersededBy: NEXT }])
+    assert.deepEqual(notice.memories, [{ id: NEXT, content: 'Current claim.', truncated: false }])
+  } finally { globalThis.fetch = ORIGINAL_FETCH }
+})
+
+test('recall failure does not change the accepted step', async () => {
+  globalThis.fetch = async () => { throw new Error('offline') }
+  try {
+    const { ctx, listeners } = context()
+    apply(ctx, { daemonUrl: 'http://127.0.0.1:3850', autoRecall: true })
+    const decision = { kind: 'enter', messages: [user('Continue')] }
+    const result = await step(listeners.get('agent/pre-step'), { agent: agent(), turn: 1, step: 1, signal: new AbortController().signal }, decision)
+    assert.equal(result, decision)
+    assert.equal(result.messages.length, 1)
+  } finally { globalThis.fetch = ORIGINAL_FETCH }
+})
+
+test('a deleted memory is still withdrawn when the replacement recall fails', async () => {
+  let first = true
+  globalThis.fetch = async (url) => {
+    const path = new URL(url).pathname
+    if (path === '/api/memory/recall' && first) {
+      first = false
+      return response({ results: [{ id: MEMORY, content: 'Soon withdrawn.' }] })
+    }
+    if (path === `/api/memory/${MEMORY}/lineage`) return response({ error: 'not found' }, 404)
+    if (path === '/api/memory/recall') return response({ error: 'unavailable' }, 503)
+    throw new Error('unexpected ' + path)
+  }
+  try {
+    const { ctx, listeners } = context()
+    apply(ctx, { daemonUrl: 'http://127.0.0.1:3850', autoRecall: true })
+    const listener = listeners.get('agent/pre-step')
+    const agentInstance = agent()
+    await step(listener, { agent: agentInstance, turn: 1, step: 1, signal: new AbortController().signal })
+    const second = await step(listener, { agent: agentInstance, turn: 2, step: 1, signal: new AbortController().signal })
+    assert.equal(second.messages.length, 2)
+    const notice = JSON.parse(second.messages[1].content[0].text.slice(18, -18))
+    assert.deepEqual(notice.withdrawn, [{ id: MEMORY, reason: 'deleted' }])
+    assert.deepEqual(notice.memories, [])
+  } finally { globalThis.fetch = ORIGINAL_FETCH }
+})
+
+test('write tools require approval and supersede uses the configured scope', async () => {
+  const writes = []
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(url).pathname
+    if (path === '/api/memory/remember') { writes.push(JSON.parse(init.body)); return response({ id: NEXT }) }
+    throw new Error('unexpected ' + path)
+  }
+  try {
+    const { ctx, tools, calls } = context('allowed-once')
+    apply(ctx, { daemonUrl: 'http://127.0.0.1:3850', allowWrites: true, project: 'demo', scope: 'team:alpha' })
+    assert.deepEqual([...tools.keys()], ['signet_status', 'signet_remember', 'signet_supersede'])
+    const remembered = await tools.get('signet_remember').execute(
+      { content: 'New fact' },
+      { agent: agent(), callId: 'call-1', signal: new AbortController().signal },
+    )
+    assert.equal(remembered.id, NEXT)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].toolName, 'signet_remember')
+    assert.equal(writes[0].project, 'demo')
+    assert.equal(writes[0].scope, 'team:alpha')
+
+    const superseded = await tools.get('signet_supersede').execute(
+      { id: MEMORY, content: 'Corrected fact', reason: 'Evidence changed' },
+      { agent: agent(), callId: 'call-2', signal: new AbortController().signal },
+    )
+    assert.equal(superseded.id, NEXT)
+    assert.equal(writes[1].supersedes, MEMORY)
+    assert.equal(writes[1].reason, 'Evidence changed')
+    assert.equal(calls.length, 2)
+  } finally { globalThis.fetch = ORIGINAL_FETCH }
+})
+
+test('a denied write makes no daemon request', async () => {
+  let called = false
+  globalThis.fetch = async () => { called = true; throw new Error('should not run') }
+  try {
+    const { ctx, tools } = context('rejected')
+    apply(ctx, { daemonUrl: 'http://127.0.0.1:3850', allowWrites: true })
+    await assert.rejects(
+      () => tools.get('signet_remember').execute({ content: 'No' }, { agent: agent(), callId: 'call-1', signal: new AbortController().signal }),
+      /not approved/,
+    )
+    assert.equal(called, false)
+  } finally { globalThis.fetch = ORIGINAL_FETCH }
+})

@@ -1,0 +1,3 @@
+- insert:
+    - id: signet-memory
+      name: '@agent-interop/signet-memory'
