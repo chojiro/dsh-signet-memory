@@ -1,10 +1,34 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { digestContent, readConfig, SignetClient, SignetError } from './lib/signet.js'
+import z from '@deepseek-ai/schemastery'
+import { digestContent, normalizeProjectPath, readConfig, SignetClient, SignetError } from './lib/signet.js'
 
 const SOURCE = 'signet-memory'
+const MAX_CONTENT_CHARS = 800
 const states = new WeakMap()
 
 export const name = SOURCE
+export const inject = ['tools']
+
+export const Config = z.object({
+  daemonUrl: z.string().description('Signet daemon URL. The adapter stays inert until this is set.'),
+  agentId: z.string().default('deepseek-harness').description('Shared Signet agent ID.'),
+  project: z.string().description('Fallback project, or the fixed project when projectFromWorkspace is false.'),
+  projectFromWorkspace: z.boolean().default(false).description('Derive the Signet project from each session working directory.'),
+  globalProject: z.string().description('Optional shared project for global memories.'),
+  scope: z.string().description('Optional Signet memory scope filter.'),
+  visibility: z.string().default('private').description('Signet visibility: private or global.'),
+  autoRecall: z.boolean().default(false).description('Automatically inject canonical memories before each new user turn.'),
+  allowWrites: z.boolean().default(false).description('Expose the remember and supersede tools.'),
+  requireConfirmation: z.boolean().default(true).description('Ask for approval before each memory write.'),
+  recallTimeoutMs: z.number().step(1).min(100).max(120000).default(15000).description('Timeout for recall and read requests, in milliseconds.'),
+  memoryTimeoutMs: z.number().step(1).min(100).max(120000).default(30000).description('Timeout for memory write requests, in milliseconds.'),
+  timeoutMs: z.number().step(1).min(100).max(120000).description('Legacy timeout applied to both recall and memory writes when no specific timeout is set.'),
+  limit: z.number().step(1).min(1).max(20).default(5).description('Most memories considered per new user turn.'),
+  maxChars: z.number().step(1).min(100).max(50000).default(8000).description('Largest injected memory block, in characters.'),
+  minScore: z.number().min(0).max(1).description('Optional minimum Signet recall score.'),
+  apiKeyEnv: z.string().default('SIGNET_API_KEY').description('Environment variable holding a Signet bearer token.'),
+  sessionKeyPrefix: z.string().default('dsh').description('Prefix for Signet session de-duplication keys.'),
+})
 
 function textOf(content) {
   return content.filter(block => block.type === 'text').map(block => block.text).join('\n').trim()
@@ -19,6 +43,56 @@ function latestUserText(messages) {
     }
   }
   return undefined
+}
+
+function workspaceProject(ctx, agent, config) {
+  if (!config.projectFromWorkspace) return config.project
+  let directory
+  try {
+    directory = ctx.get?.('workingDirectory')?.get(agent.session) ?? agent.session.header?.cwd
+  } catch {
+    // Fall through to the configured project when the service cannot report a directory.
+  }
+  return normalizeProjectPath(directory) ?? config.project
+}
+
+function projectsForSession(ctx, agent, config) {
+  const projects = []
+  const workspace = workspaceProject(ctx, agent, config)
+  if (workspace !== undefined) projects.push(workspace)
+  if (config.globalProject !== undefined && !projects.includes(config.globalProject)) projects.push(config.globalProject)
+  // Preserve the legacy unscoped recall when no project or global project is configured.
+  if (projects.length === 0 && !config.projectFromWorkspace) projects.push(undefined)
+  return projects
+}
+
+function sortedUnique(results) {
+  const byId = new Map()
+  for (const result of results) {
+    const previous = byId.get(result.id)
+    if (previous === undefined || (result.score ?? 0) > (previous.score ?? 0)) byId.set(result.id, result)
+  }
+  return [...byId.values()].sort((a, b) => (b.score ?? 0) - (a.score ?? 0))
+}
+
+function mergeScopedResults(scopes, limit) {
+  const ranked = scopes.map(rows => sortedUnique(rows))
+  const merged = []
+  const seen = new Set()
+  for (let rank = 0; merged.length < limit; rank += 1) {
+    let found = false
+    for (const rows of ranked) {
+      const row = rows[rank]
+      if (row === undefined) continue
+      found = true
+      if (seen.has(row.id)) continue
+      seen.add(row.id)
+      merged.push(row)
+      if (merged.length >= limit) break
+    }
+    if (!found) break
+  }
+  return merged
 }
 
 function stateFor(session) {
@@ -140,6 +214,36 @@ export function apply(ctx, rawConfig) {
     },
   })
 
+  activeTool(ctx, {
+    name: 'signet_search',
+    description: 'Search the configured Signet store for current canonical memories with their IDs. Results are limited to the current session workspace and optional global project.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'What to search for.' },
+      },
+      required: ['query'],
+      additionalProperties: false,
+    },
+    output: output(),
+    isConcurrencySafe: () => true,
+    execute: async (args, exec) => {
+      if (typeof args?.query !== 'string' || args.query.trim() === '') throw new Error('query must be a non-empty string')
+      const scopes = []
+      for (const project of projectsForSession(ctx, exec.agent, config)) {
+        scopes.push(await client.recall(args.query.trim(), `${config.sessionKeyPrefix}:${exec.agent.id}`, exec.signal, project))
+      }
+      return {
+        results: mergeScopedResults(scopes, config.limit).map(row => ({
+          id: row.id,
+          content: row.content,
+          type: row.type ?? null,
+          project: row.project ?? null,
+        })),
+      }
+    },
+  })
+
   if (config.autoRecall) {
     ctx.on('agent/pre-step', async (payload, next) => {
       const decision = await next()
@@ -182,18 +286,21 @@ export function apply(ctx, rawConfig) {
 
         const added = []
         if (query !== undefined) {
-          try {
-            const results = await client.recall(query, `${config.sessionKeyPrefix}:${payload.agent.id}`, payload.signal)
-            for (const result of results) {
+          const scopes = []
+          for (const project of projectsForSession(ctx, payload.agent, config)) {
+            try {
+              scopes.push(await client.recall(query, `${config.sessionKeyPrefix}:${payload.agent.id}`, payload.signal, project))
+            } catch {
+              // A recall failure in one scope must not suppress a withdrawal already detected.
+            }
+          }
+          for (const result of mergeScopedResults(scopes, config.limit)) {
               const digest = digestContent(result.content)
               const record = state.records.get(result.id)
               if (record?.withdrawn) continue
               if (record !== undefined && !record.invalid && record.digest === digest) continue
               added.push({ id: result.id, content: result.content, digest })
               state.records.set(result.id, { digest, invalid: false, withdrawn: false })
-            }
-          } catch {
-            // A recall failure must not suppress a withdrawal already detected.
           }
         }
 
@@ -218,6 +325,7 @@ export function apply(ctx, rawConfig) {
         content: { type: 'string', description: 'The memory claim to store.' },
         type: { type: 'string', description: 'Optional Signet memory type.' },
         importance: { type: 'number', minimum: 0, maximum: 1, description: 'Optional importance from 0 to 1.' },
+        target: { type: 'string', enum: ['workspace', 'global'], description: 'Where to store the memory. Defaults to the current workspace.' },
       },
       required: ['content'],
       additionalProperties: false,
@@ -228,11 +336,19 @@ export function apply(ctx, rawConfig) {
       if (typeof args?.content !== 'string' || args.content.trim() === '') throw new Error('content must be a non-empty string')
       if (args.type !== undefined && typeof args.type !== 'string') throw new Error('type must be a string')
       if (args.importance !== undefined && (typeof args.importance !== 'number' || !Number.isFinite(args.importance) || args.importance < 0 || args.importance > 1)) throw new Error('importance must be from 0 through 1')
-      await confirmed(ctx, config, exec, 'signet_remember', 'store a new memory')
+      const target = args.target ?? 'workspace'
+      if (target !== 'workspace' && target !== 'global') throw new Error('target must be "workspace" or "global"')
+      const project = target === 'global' ? config.globalProject : workspaceProject(ctx, exec.agent, config)
+      if (target === 'global' && project === undefined) throw new Error('globalProject must be configured before writing a global memory')
+      if (target === 'workspace' && config.projectFromWorkspace && project === undefined) throw new Error('No workspace project is available for this session; configure a working directory or a fallback project')
       const content = args.content.trim()
-      const key = idempotencyKey(['remember', config.agentId, config.project ?? '', config.scope ?? '', config.visibility, content, args.type ?? '', args.importance ?? null])
-      const result = await client.remember({ content, type: args.type, importance: args.importance }, exec.signal, key)
-      return { id: result?.id ?? null, ids: Array.isArray(result?.ids) ? result.ids : undefined, deduped: result?.deduped === true }
+      if (content.length > MAX_CONTENT_CHARS) throw new Error(`content must be ${MAX_CONTENT_CHARS} characters or fewer`)
+      await confirmed(ctx, config, exec, 'signet_remember', 'store a new memory')
+      const key = idempotencyKey(['remember', config.agentId, project ?? '', config.scope ?? '', config.visibility, content, args.type ?? '', args.importance ?? null, target])
+      const result = await client.remember({ content, type: args.type, importance: args.importance, project }, exec.signal, key)
+      const stored = { id: result?.id ?? null, deduped: result?.deduped === true }
+      if (Array.isArray(result?.ids)) stored.ids = result.ids
+      return stored
     },
   })
 
@@ -255,18 +371,34 @@ export function apply(ctx, rawConfig) {
       if (typeof args?.id !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(args.id)) throw new Error('id must be a Signet memory ID')
       if (typeof args.content !== 'string' || args.content.trim() === '') throw new Error('content must be a non-empty string')
       if (args.reason !== undefined && typeof args.reason !== 'string') throw new Error('reason must be a string')
-      await confirmed(ctx, config, exec, 'signet_supersede', 'supersede an existing memory')
       const content = args.content.trim()
+      if (content.length > MAX_CONTENT_CHARS) throw new Error(`content must be ${MAX_CONTENT_CHARS} characters or fewer`)
+      const memory = await client.memory(args.id, exec.signal)
+      const lineage = await client.lineage(args.id, exec.signal)
+      const current = lineage.find(row => row.id === args.id)
+      if (current === undefined) throw new Error('The Signet memory was not found in the returned lineage.')
+      if (typeof current.supersededBy === 'string' && current.supersededBy !== '') throw new Error('The Signet memory is already superseded; update the current memory instead.')
+      const owner = memory.agent_id ?? memory.agentId
+      if (typeof owner === 'string' && owner !== config.agentId) throw new Error('The Signet memory belongs to a different configured agent.')
+      if (config.projectFromWorkspace || config.globalProject !== undefined) {
+        const allowed = [workspaceProject(ctx, exec.agent, config), config.globalProject].filter(project => project !== undefined)
+        if (typeof memory.project !== 'string' || !allowed.includes(memory.project)) throw new Error('The Signet memory is outside this session\'s workspace or global scope.')
+      }
+      await confirmed(ctx, config, exec, 'signet_supersede', 'supersede an existing memory')
       const reason = args.reason?.trim()
-      const key = idempotencyKey(['supersede', config.agentId, config.project ?? '', config.scope ?? '', config.visibility, args.id, content, reason ?? ''])
-      const result = await client.remember({ content, reason, supersedes: args.id }, exec.signal, key)
+      const project = typeof memory.project === 'string' ? memory.project : undefined
+      const input = { content, reason, supersedes: args.id, project }
+      const scope = memory.scope ?? current.scope
+      if (scope !== undefined) input.scope = scope
+      const key = idempotencyKey(['supersede', config.agentId, project ?? '', config.scope ?? '', config.visibility, args.id, content, reason ?? ''])
+      const result = await client.remember(input, exec.signal, key)
       try {
         const state = await loadState(exec.agent)
         if (state.records.has(args.id)) state.dirty = true
       } catch {
         // The next accepted turn still checks the recorded memory before recalling it again.
       }
-      return { id: result?.id ?? null, superseded: result?.superseded ?? null }
+      return { id: result?.id ?? null, superseded: result?.superseded ?? null, obsoleteId: args.id, message: 'The previous memory is obsolete; do not rely on earlier text from it.' }
     },
   })
 }

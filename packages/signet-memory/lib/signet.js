@@ -2,6 +2,17 @@ import { createHash } from 'node:crypto'
 
 const LOOPBACK = new Set(['localhost', '127.0.0.1', '::1', '[::1]'])
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const hasOwn = (object, key) => Object.prototype.hasOwnProperty.call(object, key)
+
+/** Normalize a session directory into a stable Signet project key. */
+export function normalizeProjectPath(value) {
+  if (typeof value !== 'string') return undefined
+  let text = value.trim().replaceAll('\\', '/')
+  if (text === '') return undefined
+  if (!/^\/$/.test(text) && !/^[A-Za-z]:\/$/.test(text)) text = text.replace(/\/+$/, '')
+  if (/^[A-Za-z]:\//.test(text) || text.startsWith('//')) text = text.toLowerCase()
+  return text
+}
 
 /** A failed Signet request, with only safe diagnostic fields. */
 export class SignetError extends Error {
@@ -56,19 +67,27 @@ export function readConfig(raw) {
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(apiKeyEnv)) throw new Error('apiKeyEnv must be an environment variable name')
   const agentId = stringOption(raw.agentId, 'agentId') ?? 'deepseek-harness'
   const project = stringOption(raw.project, 'project')
+  const projectFromWorkspace = booleanOption(raw.projectFromWorkspace, 'projectFromWorkspace', false)
+  const globalProject = stringOption(raw.globalProject, 'globalProject')
   const scope = stringOption(raw.scope, 'scope')
   const minScore = raw.minScore
   if (minScore !== undefined && (typeof minScore !== 'number' || !Number.isFinite(minScore) || minScore < 0 || minScore > 1)) throw new RangeError('minScore must be from 0 through 1')
+  const legacyTimeoutMs = raw.timeoutMs === undefined ? undefined : integerOption(raw.timeoutMs, 'timeoutMs', 10000, 100, 120000)
+  const recallTimeoutMs = integerOption(raw.recallTimeoutMs, 'recallTimeoutMs', legacyTimeoutMs ?? 15000, 100, 120000)
+  const memoryTimeoutMs = integerOption(raw.memoryTimeoutMs, 'memoryTimeoutMs', legacyTimeoutMs ?? 30000, 100, 120000)
   return {
     daemonUrl: url.href.replace(/\/$/, ''),
     agentId,
     project,
+    projectFromWorkspace,
+    globalProject,
     scope,
     visibility,
     autoRecall,
     allowWrites,
     requireConfirmation: booleanOption(raw.requireConfirmation, 'requireConfirmation', true),
-    timeoutMs: integerOption(raw.timeoutMs, 'timeoutMs', 2000, 100, 60000),
+    recallTimeoutMs,
+    memoryTimeoutMs,
     limit: integerOption(raw.limit, 'limit', 5, 1, 20),
     maxChars: integerOption(raw.maxChars, 'maxChars', 8000, 100, 50000),
     minScore,
@@ -94,8 +113,8 @@ export class SignetClient {
     this.env = env
   }
 
-  async request(path, { method = 'GET', body, signal, headers = {} } = {}) {
-    const timeout = AbortSignal.timeout(this.config.timeoutMs)
+  async request(path, { method = 'GET', body, signal, headers = {}, timeoutMs = this.config.recallTimeoutMs } = {}) {
+    const timeout = AbortSignal.timeout(timeoutMs)
     const combined = signal === undefined ? timeout : AbortSignal.any([signal, timeout])
     const requestHeaders = { accept: 'application/json', ...headers }
     if (body !== undefined) requestHeaders['content-type'] = 'application/json'
@@ -133,8 +152,14 @@ export class SignetClient {
     return this.request('/health/ready', { signal })
   }
 
-  async recall(query, sessionKey, signal) {
-    const { agentId, project, scope, limit, minScore } = this.config
+  async memory(id, signal) {
+    const result = await this.request(`/api/memory/${encodeURIComponent(id)}?agentId=${encodeURIComponent(this.config.agentId)}`, { signal })
+    if (!result || typeof result !== 'object' || typeof result.id !== 'string') throw new SignetError('Signet returned an unexpected memory response.')
+    return result
+  }
+
+  async recall(query, sessionKey, signal, project = this.config.project) {
+    const { agentId, scope, limit, minScore } = this.config
     const result = await this.request('/api/memory/recall', {
       method: 'POST',
       signal,
@@ -152,25 +177,33 @@ export class SignetClient {
       },
     })
     if (!result || !Array.isArray(result.results)) throw new SignetError('Signet returned an unexpected recall response.')
-    return result.results.filter(row => row && typeof row.id === 'string' && UUID.test(row.id) && typeof row.content === 'string' && row.content.length > 0)
+    return result.results.filter(row => row
+      && row.supplementary !== true
+      && typeof row.id === 'string'
+      && UUID.test(row.id)
+      && typeof row.content === 'string'
+      && row.content.length > 0)
   }
 
   async lineage(id, signal) {
-    const result = await this.request(`/api/memory/${encodeURIComponent(id)}/lineage`, { signal })
+    const result = await this.request(`/api/memory/${encodeURIComponent(id)}/lineage?agentId=${encodeURIComponent(this.config.agentId)}`, { signal })
     if (!result || !Array.isArray(result.lineage)) throw new SignetError('Signet returned an unexpected memory lineage response.')
     return result.lineage
   }
 
   async remember(input, signal, idempotencyKey) {
-    const { agentId, project, scope, visibility } = this.config
+    const { agentId, visibility } = this.config
+    const project = hasOwn(input, 'project') ? input.project : this.config.project
+    const scope = hasOwn(input, 'scope') ? input.scope : this.config.scope
     return this.request('/api/memory/remember', {
       method: 'POST',
       signal,
+      timeoutMs: this.config.memoryTimeoutMs,
       headers: idempotencyKey === undefined ? {} : { 'idempotency-key': idempotencyKey },
       body: {
         content: input.content,
         who: 'deepseek-harness',
-        sourceType: 'dsh',
+        sourceType: input.sourceType ?? 'dsh',
         agentId,
         visibility,
         idempotencyKey,

@@ -1,28 +1,43 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { apply, name } from '../index.js'
+import { apply, Config, inject, name } from '../index.js'
 import { digestContent, readConfig } from '../lib/signet.js'
 
 const MEMORY = '11111111-1111-4111-8111-111111111111'
 const NEXT = '22222222-2222-4222-8222-222222222222'
 const ORIGINAL_FETCH = globalThis.fetch
 
+test('declares the tools service dependency', () => {
+  assert.deepEqual(inject, ['tools'])
+})
+
+test('host config schema exposes the default timeouts', () => {
+  const config = new Config({})
+  assert.equal(config.recallTimeoutMs, 15000)
+  assert.equal(config.memoryTimeoutMs, 30000)
+  assert.equal(config.projectFromWorkspace, false)
+})
+
 function user(text) {
   return { id: 'user-1', role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } }
 }
 
-function agent(events = []) {
-  return { id: 'session-1', session: { readEvents: async () => events } }
+function agent(events = [], cwd) {
+  return { id: 'session-1', session: { readEvents: async () => events, header: cwd === undefined ? {} : { cwd } } }
 }
 
-function context(approval = 'allowed-once') {
+function context(approval = 'allowed-once', workingDirectory) {
   const listeners = new Map()
   const tools = new Map()
   const calls = []
   const ctx = {
     on(event, listener) { listeners.set(event, listener); return () => {} },
     tools: { register(definition) { tools.set(definition.name, definition); return () => {} } },
-    get(service) { return service === 'approval' ? { request: async request => { calls.push(request); return approval } } : undefined },
+    get(service) {
+      if (service === 'approval') return { request: async request => { calls.push(request); return approval } }
+      if (service === 'workingDirectory' && workingDirectory !== undefined) return { get: () => workingDirectory }
+      return undefined
+    },
   }
   return { ctx, listeners, tools, calls }
 }
@@ -42,6 +57,15 @@ test('config is inert without a daemon URL and rejects unsafe endpoints', () => 
   assert.throws(() => readConfig({ daemonUrl: 'https://user:pass@example.com' }), /credentials/)
   assert.throws(() => readConfig({ autoRecall: true }), /requires daemonUrl/)
   assert.equal(readConfig({ daemonUrl: 'http://127.0.0.1:3850', autoRecall: true }).autoRecall, true)
+  const defaults = readConfig({ daemonUrl: 'http://127.0.0.1:3850' })
+  assert.equal(defaults.recallTimeoutMs, 15000)
+  assert.equal(defaults.memoryTimeoutMs, 30000)
+  const configuredTimeouts = readConfig({ daemonUrl: 'http://127.0.0.1:3850', recallTimeoutMs: 12000, memoryTimeoutMs: 40000 })
+  assert.equal(configuredTimeouts.recallTimeoutMs, 12000)
+  assert.equal(configuredTimeouts.memoryTimeoutMs, 40000)
+  const legacyTimeout = readConfig({ daemonUrl: 'http://127.0.0.1:3850', timeoutMs: 5000 })
+  assert.equal(legacyTimeout.recallTimeoutMs, 5000)
+  assert.equal(legacyTimeout.memoryTimeoutMs, 5000)
 })
 
 test('no config registers no tools or listeners and performs no request', () => {
@@ -149,20 +173,26 @@ test('a deleted memory is still withdrawn when the replacement recall fails', as
 
 test('write tools require approval and supersede uses the configured scope', async () => {
   const writes = []
+  const detailUrls = []
   globalThis.fetch = async (url, init) => {
-    const path = new URL(url).pathname
+    const requestUrl = new URL(url)
+    const path = requestUrl.pathname
+    if (path.startsWith('/api/memory/') && path !== '/api/memory/remember') detailUrls.push(requestUrl)
+    if (path === `/api/memory/${MEMORY}`) return response({ id: MEMORY, content: 'Old fact', project: 'demo', agent_id: 'deepseek-harness' })
+    if (path === `/api/memory/${MEMORY}/lineage`) return response({ lineage: [{ id: MEMORY, content: 'Old fact', project: 'demo', scope: 'team:alpha' }] })
     if (path === '/api/memory/remember') { writes.push(JSON.parse(init.body)); return response({ id: NEXT }) }
     throw new Error('unexpected ' + path)
   }
   try {
     const { ctx, tools, calls } = context('allowed-once')
     apply(ctx, { daemonUrl: 'http://127.0.0.1:3850', allowWrites: true, project: 'demo', scope: 'team:alpha' })
-    assert.deepEqual([...tools.keys()], ['signet_status', 'signet_remember', 'signet_supersede'])
+    assert.deepEqual([...tools.keys()], ['signet_status', 'signet_search', 'signet_remember', 'signet_supersede'])
     const remembered = await tools.get('signet_remember').execute(
       { content: 'New fact' },
       { agent: agent(), callId: 'call-1', signal: new AbortController().signal },
     )
     assert.equal(remembered.id, NEXT)
+    assert.deepEqual(JSON.parse(JSON.stringify(remembered)), remembered)
     assert.equal(calls.length, 1)
     assert.equal(calls[0].toolName, 'signet_remember')
     assert.equal(writes[0].project, 'demo')
@@ -175,6 +205,8 @@ test('write tools require approval and supersede uses the configured scope', asy
     assert.equal(superseded.id, NEXT)
     assert.equal(writes[1].supersedes, MEMORY)
     assert.equal(writes[1].reason, 'Evidence changed')
+    assert.equal(detailUrls.length, 2)
+    assert.ok(detailUrls.every(url => url.searchParams.get('agentId') === 'deepseek-harness'))
     assert.equal(calls.length, 2)
   } finally { globalThis.fetch = ORIGINAL_FETCH }
 })
@@ -190,5 +222,120 @@ test('a denied write makes no daemon request', async () => {
       /not approved/,
     )
     assert.equal(called, false)
+  } finally { globalThis.fetch = ORIGINAL_FETCH }
+})
+
+test('workspace and global recalls merge, deduplicate, and exclude supplementary evidence', async () => {
+  const recallBodies = []
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(url).pathname
+    if (path !== '/api/memory/recall') throw new Error('unexpected ' + path)
+    const body = JSON.parse(init.body)
+    recallBodies.push(body)
+    if (body.project === 'c:/work/alpha') {
+      return response({ results: [
+        { id: MEMORY, content: 'Workspace fact.', score: 0.7, project: 'c:/work/alpha' },
+        { id: '44444444-4444-4444-8444-444444444444', content: 'Evidence only.', score: 0.99, supplementary: true },
+        { id: NEXT, content: 'Shared fact.', score: 0.4, project: '__global__' },
+      ] })
+    }
+    if (body.project === '__global__') {
+      return response({ results: [
+        { id: NEXT, content: 'Shared fact.', score: 0.4, project: '__global__' },
+        { id: '33333333-3333-4333-8333-333333333333', content: 'Global fact.', score: 0.9, project: '__global__' },
+      ] })
+    }
+    throw new Error('unexpected project ' + body.project)
+  }
+  try {
+    const { ctx, listeners } = context('allowed-once', 'C:\\Work\\Alpha\\')
+    apply(ctx, {
+      daemonUrl: 'http://127.0.0.1:3850',
+      autoRecall: true,
+      projectFromWorkspace: true,
+      globalProject: '__global__',
+      limit: 5,
+    })
+    const result = await step(listeners.get('agent/pre-step'), {
+      agent: agent(),
+      turn: 1,
+      step: 1,
+      signal: new AbortController().signal,
+    })
+    assert.deepEqual(recallBodies.map(body => body.project).sort(), ['__global__', 'c:/work/alpha'])
+    const snapshot = JSON.parse(result.messages[1].content[0].text.slice(18, -18))
+    assert.deepEqual(snapshot.memories.map(memory => memory.id), [
+      MEMORY,
+      '33333333-3333-4333-8333-333333333333',
+      NEXT,
+    ])
+    assert.equal(result.messages[1].content[0].text.includes('Evidence only.'), false)
+  } finally { globalThis.fetch = ORIGINAL_FETCH }
+})
+
+test('workspace mode falls back to the session header and signet_search stays canonical and scoped', async () => {
+  const bodies = []
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(url).pathname
+    if (path !== '/api/memory/recall') throw new Error('unexpected ' + path)
+    const body = JSON.parse(init.body)
+    bodies.push(body)
+    return response({ results: [
+      { id: body.project === 'c:/work/beta' ? MEMORY : NEXT, content: 'Scoped fact.', score: 0.8, project: body.project },
+      { id: '44444444-4444-4444-8444-444444444444', content: 'Evidence only.', score: 0.99, supplementary: true },
+    ] })
+  }
+  try {
+    const { ctx, tools } = context('allowed-once')
+    apply(ctx, {
+      daemonUrl: 'http://127.0.0.1:3850',
+      projectFromWorkspace: true,
+      globalProject: '__global__',
+    })
+    const result = await tools.get('signet_search').execute(
+      { query: 'deploy' },
+      { agent: agent([], 'C:\\Work\\Beta\\'), signal: new AbortController().signal },
+    )
+    assert.deepEqual(bodies.map(body => body.project).sort(), ['__global__', 'c:/work/beta'])
+    assert.deepEqual(result.results.map(row => row.id).sort(), [MEMORY, NEXT].sort())
+    assert.equal(result.results.some(row => row.id === '44444444-4444-4444-8444-444444444444'), false)
+  } finally { globalThis.fetch = ORIGINAL_FETCH }
+})
+
+test('writes use the current workspace or global project and supersede refuses another workspace', async () => {
+  const writes = []
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(url).pathname
+    if (path === `/api/memory/${MEMORY}`) {
+      return response({ id: MEMORY, content: 'Old fact.', project: 'c:/work/other', agent_id: 'deepseek-harness' })
+    }
+    if (path === `/api/memory/${MEMORY}/lineage`) {
+      return response({ lineage: [{ id: MEMORY, content: 'Old fact.', project: 'c:/work/other' }] })
+    }
+    if (path === '/api/memory/remember') {
+      writes.push(JSON.parse(init.body))
+      return response({ id: NEXT })
+    }
+    throw new Error('unexpected ' + path)
+  }
+  try {
+    const { ctx, tools } = context('allowed-once')
+    apply(ctx, {
+      daemonUrl: 'http://127.0.0.1:3850',
+      projectFromWorkspace: true,
+      globalProject: '__global__',
+      allowWrites: true,
+      requireConfirmation: false,
+    })
+    const sessionAgent = agent([], 'C:\\Work\\Beta\\')
+    const exec = { agent: sessionAgent, callId: 'call-1', signal: new AbortController().signal }
+    await tools.get('signet_remember').execute({ content: 'Workspace fact.' }, exec)
+    await tools.get('signet_remember').execute({ content: 'Global preference.', target: 'global' }, exec)
+    assert.deepEqual(writes.map(write => write.project), ['c:/work/beta', '__global__'])
+    await assert.rejects(
+      () => tools.get('signet_supersede').execute({ id: MEMORY, content: 'Replacement.' }, exec),
+      /outside this session/,
+    )
+    assert.equal(writes.length, 2)
   } finally { globalThis.fetch = ORIGINAL_FETCH }
 })

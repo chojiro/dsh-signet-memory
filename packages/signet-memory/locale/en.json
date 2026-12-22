@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Shared memory (Signet)",
-    "description": "Optionally recalls memories from a Signet daemon you install and configure separately. Inert until configured.",
+    "description": "Optionally recalls workspace-scoped and global memories from a Signet daemon you install and configure separately. Inert until configured.",
     "detail": "docs/DETAIL.md"
   }
 }
