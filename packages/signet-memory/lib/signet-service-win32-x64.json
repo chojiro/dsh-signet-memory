@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "version": "1.0.1-dsh.1",
-  "url": "https://github.com/chojiro/signetai/releases/download/dsh-a11y-signet-1.0.1.1/signet-win32-x64.exe",
-  "size": 274706944,
-  "sha256": "ad39fe8d250c9ae4705b6793148fd5c60765e83dcc5933134320dd8c824ce228"
+  "version": "1.0.1-dsh.2",
+  "url": "https://github.com/chojiro/signetai/releases/download/dsh-a11y-signet-1.0.1.2/signet-win32-x64.exe",
+  "size": 274707456,
+  "sha256": "bbcedd76413a933715983939421022aea643f1e13b6c729c98d3154442f9d5f8"
 }

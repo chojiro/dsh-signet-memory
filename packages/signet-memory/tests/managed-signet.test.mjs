@@ -216,10 +216,10 @@ test('validates a schema-version-1 manifest without pinning a Signet version', (
 
 test('pins the published DSH A11y Signet fork artifact', async () => {
   const manifest = validateServiceManifest(JSON.parse(await readFile(new URL('../lib/signet-service-win32-x64.json', import.meta.url), 'utf8')))
-  assert.equal(manifest.version, '1.0.1-dsh.1')
-  assert.equal(manifest.url, 'https://github.com/chojiro/signetai/releases/download/dsh-a11y-signet-1.0.1.1/signet-win32-x64.exe')
-  assert.equal(manifest.size, 274706944)
-  assert.equal(manifest.sha256, 'ad39fe8d250c9ae4705b6793148fd5c60765e83dcc5933134320dd8c824ce228')
+  assert.equal(manifest.version, '1.0.1-dsh.2')
+  assert.equal(manifest.url, 'https://github.com/chojiro/signetai/releases/download/dsh-a11y-signet-1.0.1.2/signet-win32-x64.exe')
+  assert.equal(manifest.size, 274707456)
+  assert.equal(manifest.sha256, 'bbcedd76413a933715983939421022aea643f1e13b6c729c98d3154442f9d5f8')
 })
 
 test('streams a verified component executable, reuses it, and re-verifies it before reuse', async t => {
