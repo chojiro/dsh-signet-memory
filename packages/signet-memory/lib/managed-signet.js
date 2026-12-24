@@ -498,6 +498,7 @@ function positiveMilliseconds(name, value) {
  * @param {number} [options.startupTimeoutMs] - Maximum wait for the listening handshake, in milliseconds.
  * @param {number} [options.shutdownTimeoutMs] - Maximum wait for graceful shutdown before termination, in milliseconds.
  * @param {number} [options.graceMs] - Termination grace passed to the subprocess service, in milliseconds.
+ * @param {Record<string, string | undefined>} [options.env] - Additional child environment values; the lifecycle entrypoint flag is always cleared.
  * @param {AbortSignal} [options.signal] - Cancels starting before the listening handshake completes.
  * @returns {Promise<{ endpoint: string, workspace: string, port: number, pid: number, stop(): Promise<{ graceful: boolean }> }>} Running service facts and an idempotent stopper. `stop()` reports `graceful: true` when the authenticated request led to a zero-code exit without using the termination fallback.
  */
@@ -507,6 +508,7 @@ export async function startManagedSignet(options = {}) {
     startupTimeoutMs = 15_000,
     shutdownTimeoutMs = 5_000,
     graceMs = 5_000,
+    env = {},
     signal,
   } = options
   if (typeof executable !== 'string' || executable === '' || !isAbsolute(executable)) throw new TypeError('executable must be an absolute path to a trusted Signet executable')
@@ -533,7 +535,7 @@ export async function startManagedSignet(options = {}) {
         control: 'pipe',
       },
       graceMs,
-      env: { SIGNET_DAEMON_ENTRYPOINT: undefined, SIGNET_DAEMON_READY_FD: undefined },
+      env: { ...env, SIGNET_DAEMON_ENTRYPOINT: undefined, SIGNET_DAEMON_READY_FD: undefined },
     })
   } catch (error) {
     throw new ManagedSignetError('unavailable', 'The subprocess service could not start the Signet executable.', { cause: error })
@@ -586,5 +588,74 @@ export async function startManagedSignet(options = {}) {
       })
       return stopPromise
     },
+  }
+}
+
+async function serviceJson(endpoint, path, init, fetchImpl, signal) {
+  let response
+  try {
+    response = await fetchImpl(endpoint + path, { ...init, signal, headers: { 'content-type': 'application/json', ...init.headers } })
+  } catch (error) {
+    if (signal?.aborted) throw error
+    throw new ManagedSignetError('authentication-failed', 'The Signet service did not answer the setup request.', { cause: error })
+  }
+  let body
+  try { body = await response.json() } catch { body = undefined }
+  if (!response.ok || body === null || typeof body !== 'object') {
+    throw new ManagedSignetError('authentication-failed', `Signet refused the setup request (HTTP ${String(response.status)}).`)
+  }
+  return body
+}
+
+/**
+ * Create a least-privilege memory key for DSH during a one-time admin-mode start. The admin password is supplied only
+ * in the child environment for this start and never persisted by this module. The service is stopped before return,
+ * whether key creation succeeded or failed. The returned raw key belongs in DSH's credential store, not in logs or
+ * plugin settings.
+ * @param {object} options - One-time authentication bootstrap options.
+ * @param {string} options.executable - Verified fork executable.
+ * @param {string} options.workspace - Initialized team-auth Signet workspace.
+ * @param {number} options.port - Allocated loopback port.
+ * @param {{ spawn(spec: object): object }} options.subprocess - DSH subprocess service or test equivalent.
+ * @param {string} options.username - One-time admin username.
+ * @param {string} options.password - One-time admin password.
+ * @param {string} options.agentId - Signet agent identity bound to the key.
+ * @param {typeof fetch} [options.fetchImpl] - Fetch implementation for tests or a managed transport.
+ * @param {number} [options.startupTimeoutMs] - Start handshake timeout.
+ * @param {number} [options.shutdownTimeoutMs] - Graceful stop timeout.
+ * @returns {Promise<{ apiKey: string, keyId: string }>} The new key for DSH's credentials store.
+ */
+export async function bootstrapManagedSignetKey(options) {
+  const {
+    executable, workspace, port, subprocess, username, password, agentId,
+    fetchImpl = globalThis.fetch, startupTimeoutMs, shutdownTimeoutMs,
+  } = options
+  if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl must be a function')
+  for (const [name, value] of Object.entries({ username, password, agentId })) {
+    if (typeof value !== 'string' || value === '') throw new TypeError(`${name} must be a non-empty string`)
+  }
+  const service = await startManagedSignet({
+    executable, workspace, port, subprocess, startupTimeoutMs, shutdownTimeoutMs,
+    env: { SIGNET_ADMIN_USERNAME: username, SIGNET_ADMIN_PASSWORD: password, SIGNET_TELEMETRY_OPTOUT: '1' },
+  })
+  try {
+    const login = await serviceJson(service.endpoint, '/api/auth/login', {
+      method: 'POST', body: JSON.stringify({ username, password }),
+    }, fetchImpl)
+    if (typeof login.token !== 'string' || login.token === '') throw new ManagedSignetError('authentication-failed', 'Signet did not issue a setup session.')
+    const created = await serviceJson(service.endpoint, '/api/auth/api-keys', {
+      method: 'POST', headers: { authorization: `Bearer ${login.token}` },
+      body: JSON.stringify({
+        name: 'DSH A11y memory', role: 'agent', permissions: ['recall', 'remember'],
+        agentId, scope: { agent: agentId },
+      }),
+    }, fetchImpl)
+    const apiKey = created.apiKey
+    if (typeof apiKey?.key !== 'string' || typeof apiKey?.id !== 'string') {
+      throw new ManagedSignetError('authentication-failed', 'Signet did not return the generated memory key.')
+    }
+    return { apiKey: apiKey.key, keyId: apiKey.id }
+  } finally {
+    await service.stop()
   }
 }
