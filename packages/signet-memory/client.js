@@ -354,12 +354,15 @@ window.__ModuleLoader__.load({
           }, setupButtonLabel),
         ),
         notice && h('p', { className: 'signet-settings-error', role: 'alert' }, notice.text),
-        h('details', { className: 'signet-settings-details' },
-          h('summary', null, 'Memory options'),
-          h('div', { className: 'signet-settings-details-body' },
-            h('p', { className: 'signet-settings-hint' },
-              'These options are stored in this DSH profile. Changing the agent ID after managed setup requires choosing Set up again.'),
-            h(SettingsEditor, { form, state, fields: MANAGED_FIELDS }))),
+        state?.status === 'ready'
+          ? h('details', { className: 'signet-settings-details' },
+            h('summary', null, 'Memory options'),
+            h('div', { className: 'signet-settings-details-body' },
+              h('p', { className: 'signet-settings-hint' },
+                'These options are stored in this DSH profile. Changing the agent ID after managed setup requires choosing Set up again.'),
+              h(SettingsEditor, { form, state, fields: MANAGED_FIELDS })))
+          : h('p', { className: 'signet-settings-hint' },
+            'Memory options will become available when the profile settings finish loading. Setup is still available above.'),
       )
     }
 
@@ -375,7 +378,9 @@ window.__ModuleLoader__.load({
 
     function SettingsPage({ form, subscribe }) {
       const state = form?.state
-      if (!state || state.status === 'loading') return h('p', { role: 'status' }, 'Loading Signet memory settings…')
+      // Managed setup owns a separate authenticated route and does not need the profile form to be ready.
+      // Keep it reachable while that form is loading (or if it never resolves), without offering a URL field.
+      if (!state || state.status === 'loading') return h(ManagedSetup, { form, state, subscribe })
       if (state.status !== 'ready') return h('p', { role: 'status' }, 'Signet memory settings are unavailable in this profile.')
       const url = typeof state.value?.daemonUrl === 'string' ? state.value.daemonUrl.trim() : ''
       if (url !== '') return h(ExternalSettings, { form, state })
