@@ -2,7 +2,9 @@
 
 An optional DeepSeek Harness adapter for a [Signet](https://github.com/Signet-AI/signetai) daemon that you install and operate separately.
 
-Installing or enabling this bundle does not contact Signet. The plugin registers no listener or tool until its config includes a daemon URL. Automatic recall and writes are separate opt-ins. It never installs, starts, or configures the daemon, and it never reads Signet's database.
+Installing or enabling this bundle does not contact Signet. The plugin registers no listener or tool until its config includes a daemon URL. Automatic recall and writes are separate opt-ins. The plugin never installs, starts, or configures the daemon, and it never reads Signet's database. An unreleased host-only module for a future DSH-managed service is described under [Unreleased managed-service path](#unreleased-managed-service-path); the plugin does not load it.
+
+When DSH exposes feature readiness, the adapter reports **Setup needed** without a daemon URL, **Starting** while it checks a configured service, and **Ready** only after an authenticated recall succeeds. A rejected credential is **Misconfigured**; an unreachable service is **Unavailable**. These labels do not turn the separately operated daemon into a DSH-managed service.
 
 The optional catalog source is `https://chojiro.github.io/dsh-plugin-index/index.json`. DSH displays the exact Git commit and directory before installation.
 
@@ -59,6 +61,28 @@ For an accepted step with user input, the Host plugin asks Signet for canonical 
 Recalled memories become part of the local DSH session history and may therefore appear in exports or shared sessions. Only synthetic memories should be used in tests and recorded examples. The plugin does not receive background invalidation events; changes from outside DSH are noticed at a later accepted step, not while a request is in flight or while a session is idle.
 
 The Host adapter uses Node's `fetch` and `@deepseek-ai/schemastery` for its settings schema. It targets Signet's documented `/api/memory/recall`, `/api/memory/:id/lineage`, `/api/memory/remember`, and `/health/ready` routes. A real Signet installation is not required to run the included synthetic tests.
+
+## Unreleased managed-service path
+
+The 0.2.0 plugin remains the external-mode adapter described above: its configuration, tools, and readiness checks only contact a Signet daemon you install and operate, and it never downloads or starts one.
+
+The package also contains an unreleased, host-only `@agent-interop/signet-memory/managed-signet` module for a future DSH-managed Signet service. Nothing in the plugin imports it: there is no setting, UI, provisioning flow, or automatic start. It targets a Signet build with the supervised `signet daemon run --path <workspace> --port <port> --ready-fd <fd>` contract; official Signet v1.0.1 does not implement that contract. Starting an executable that exits before the listening handshake fails with `ManagedSignetError` code `unavailable`.
+
+- `validateServiceManifest(manifest)` checks a schema-version-1 manifest with `version`, `url`, `size`, and `sha256`; it requires an HTTPS GitHub release URL under the DSH A11y-maintained `chojiro/signetai/releases/download/` fork and caps `size` at 512 MiB. It does not pin a Signet version.
+- `downloadServiceExecutable({ manifest, componentDirectory, fetchImpl, signal })` streams into a temporary file under `componentDirectory/signet/<version>/`, checks the exact byte count and SHA-256 before use, and atomically renames the verified file to `signet` or `signet.exe`. `componentDirectory` must be a DSH-owned components directory, not a Signet memory workspace.
+- `startManagedSignet({ executable, workspace, port, subprocess, ... })` starts through an injected DSH subprocess service (`ctx.subprocess`) with `daemon run`, a dedicated workspace and port, stdin and control pipes, validates the protocol-1 listening handshake from `handle.control` (loopback endpoint on the chosen port, matching workspace), and keeps the control token private. `stop()` sends the token-authenticated shutdown on stdin, waits briefly, then uses the provider's termination and awaits the managed range. The module never sets `SIGNET_DAEMON_ENTRYPOINT`.
+
+`ManagedSignetError.code` is one of `invalid-manifest`, `download-failed`, `download-size`, `download-integrity`, `install-failed`, `handshake-timeout`, `handshake-invalid`, `unavailable`, or `stop-timeout`. An illustrative manifest (all values are placeholders):
+
+```json
+{
+  "schemaVersion": 1,
+  "version": "1.1.0",
+  "url": "https://github.com/chojiro/signetai/releases/download/v1.1.0/signet-win32-x64.exe",
+  "size": 123456789,
+  "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}
+```
 
 ## Import existing Codex memories
 

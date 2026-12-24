@@ -80,6 +80,59 @@ test('no config registers no tools or listeners and performs no request', () => 
   } finally { globalThis.fetch = ORIGINAL_FETCH }
 })
 
+test('reports setup needed until a configured daemon answers an authenticated recall', async () => {
+  let state
+  let disposed = false
+  const cleanups = []
+  const base = context()
+  const ctx = {
+    ...base.ctx,
+    get(service) {
+      if (service === 'pluginManager') return {
+        registerFeatureReadiness(name, initial) {
+          assert.equal(name, '@agent-interop/signet-memory')
+          state = initial
+          return {
+            update(next) { state = next },
+            dispose() { disposed = true },
+          }
+        },
+      }
+      return base.ctx.get(service)
+    },
+    effect(create) {
+      const cleanup = create()
+      if (typeof cleanup === 'function') cleanups.push(cleanup)
+    },
+  }
+  apply(ctx, {})
+  assert.equal(state, 'needs-setup')
+  for (const cleanup of cleanups.splice(0)) cleanup()
+  assert.equal(disposed, true)
+
+  disposed = false
+  let authenticated = false
+  globalThis.fetch = async (url, init) => {
+    if (new URL(url).pathname !== '/api/memory/recall') throw new Error('unexpected request')
+    authenticated = init.headers.authorization === 'Bearer secret'
+    return response({ results: [] })
+  }
+  const previous = process.env.SIGNET_API_KEY
+  process.env.SIGNET_API_KEY = 'secret'
+  try {
+    apply(ctx, { daemonUrl: 'http://127.0.0.1:3850' })
+    for (let attempt = 0; attempt < 10 && state !== 'ready'; attempt += 1) await new Promise(resolve => setImmediate(resolve))
+    assert.equal(authenticated, true)
+    assert.equal(state, 'ready')
+    for (const cleanup of cleanups.splice(0)) cleanup()
+    assert.equal(disposed, true)
+  } finally {
+    if (previous === undefined) delete process.env.SIGNET_API_KEY
+    else process.env.SIGNET_API_KEY = previous
+    globalThis.fetch = ORIGINAL_FETCH
+  }
+})
+
 test('accepted user input receives one attributed recall and is not recalled again in the same turn', async () => {
   const calls = []
   globalThis.fetch = async (url, init) => {

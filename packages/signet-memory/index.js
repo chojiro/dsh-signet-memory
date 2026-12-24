@@ -199,8 +199,31 @@ async function confirmed(ctx, config, exec, toolName, summary) {
  */
 export function apply(ctx, rawConfig) {
   const config = readConfig(rawConfig)
+  const client = config === undefined ? undefined : new SignetClient(config)
+  const readiness = ctx.get?.('pluginManager')?.registerFeatureReadiness?.('@agent-interop/signet-memory', config === undefined ? 'needs-setup' : 'starting')
+  if (readiness !== undefined) {
+    ctx.effect(() => {
+      let stopped = false
+      const timer = config === undefined ? undefined : setInterval(() => { void check() }, 60_000)
+      const check = async () => {
+        if (stopped || config === undefined) return
+        try {
+          await client.recall('dsh-memory-readiness-check', 'dsh:readiness', AbortSignal.timeout(config.recallTimeoutMs))
+          if (!stopped) readiness.update('ready')
+        } catch (error) {
+          if (!stopped) readiness.update(error?.status === 401 || error?.status === 403 ? 'misconfigured' : 'unavailable')
+        }
+      }
+      if (config !== undefined) void check()
+      return () => {
+        stopped = true
+        if (timer !== undefined) clearInterval(timer)
+        readiness.dispose()
+      }
+    }, 'signet-memory: readiness')
+  }
   if (config === undefined) return
-  const client = new SignetClient(config)
+  if (client === undefined) return
 
   activeTool(ctx, {
     name: 'signet_status',

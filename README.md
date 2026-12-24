@@ -2,7 +2,7 @@
 
 An optional, opt-in [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) adapter for a separately operated [Signet](https://github.com/Signet-AI/signetai) daemon.
 
-The repository contains `@agent-interop/signet-memory`. It is not installed or enabled by default. Its optional catalog source is `https://chojiro.github.io/dsh-plugin-index/index.json`; browsing the catalog downloads nothing, and installation requires choosing a version and confirming its exact Git source. With no configured daemon URL, the installed adapter performs no network request and registers no tool or listener. It never installs or starts Signet.
+The repository contains `@agent-interop/signet-memory`. It is not installed or enabled by default. Its optional catalog source is `https://chojiro.github.io/dsh-plugin-index/index.json`; browsing the catalog downloads nothing, and installation requires choosing a version and confirming its exact Git source. With no configured daemon URL, the installed adapter performs no network request and registers no tool or listener. It never installs or starts Signet. An unreleased host-only module for a future DSH-managed path is not loaded by the plugin; see the [package documentation](packages/signet-memory/README.md#unreleased-managed-service-path).
 
 The adapter can scope automatic recall to each DSH session's workspace, merge in an optional global project, search canonical memories by ID, and remember or supersede entries with approval. It also includes an opt-in, dry-run-first importer for existing Codex memory summaries.
 

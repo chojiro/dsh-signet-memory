@@ -27,6 +27,7 @@
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
+    "./managed-signet": "./lib/managed-signet.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
@@ -34,6 +35,7 @@
     "index.js",
     "client.js",
     "lib/*.js",
+    "lib/*.json",
     "bin/*.mjs",
     "cordis.patch.yml",
     "locale/*.json",
