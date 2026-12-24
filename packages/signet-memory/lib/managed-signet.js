@@ -1,6 +1,8 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import { chmod, mkdir, mkdtemp, open, rename, rm, stat } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { spawn } from 'node:child_process'
+import { tmpdir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 
 const SCHEMA_VERSION = 1
@@ -17,6 +19,32 @@ const LOOPBACK_ENDPOINT_HOSTS = new Set(['127.0.0.1', '[::1]'])
 
 /** Largest Signet service artifact this module will download, in bytes. */
 export const MAX_SERVICE_DOWNLOAD_BYTES = 512 * 1024 * 1024
+
+const LOCAL_SETUP_PLAN = Object.freeze({
+  agentName: 'DSH A11y memory',
+  agentDescription: 'Local memory managed by DSH A11y',
+  networkMode: 'localhost',
+  harnesses: [],
+  openclawRuntimePath: 'plugin',
+  configureOpenClawWs: false,
+  embeddingProvider: 'none',
+  embeddingModel: 'nomic-embed-text',
+  embeddingDimensions: 768,
+  extractionProvider: 'none',
+  extractionModel: 'haiku',
+  searchTopK: 20,
+  searchMinScore: 0.3,
+  memorySessionBudget: 2000,
+  memoryDecayRate: 0.95,
+  gitEnabled: false,
+  signetSecretsEnabled: false,
+  graphiqEnabled: false,
+  identityMode: 'off',
+  identityPreset: 'minimal',
+  startupIdentityFiles: [],
+  specialIdentityFiles: [],
+  dreamingEnabled: false,
+})
 
 /** A failed managed-service operation with a stable, non-secret code. */
 export class ManagedSignetError extends Error {
@@ -72,6 +100,81 @@ export function validateServiceManifest(value) {
     url: value.url,
     size: value.size,
     sha256: value.sha256.toLowerCase(),
+  })
+}
+
+/**
+ * Initialize a fresh, local-only Signet workspace with the trusted fork executable. The command must support
+ * `--skip-start`; this function never launches a daemon. It adds team authentication to the fresh workspace so a
+ * later supervisor can use an authenticated DSH-owned key, and leaves all model and ingestion features off.
+ * @param {object} options - Workspace initialization options.
+ * @param {string} options.executable - Absolute path to the verified Signet executable.
+ * @param {string} options.workspace - Absolute path of the new dedicated memory workspace.
+ * @param {number} [options.timeoutMs] - Maximum setup duration.
+ * @param {AbortSignal} [options.signal] - Cancellation for the setup process.
+ * @returns {Promise<{ workspace: string, initialized: true }>} The initialized workspace.
+ */
+export async function initializeManagedSignetWorkspace(options = {}) {
+  const { executable, workspace, timeoutMs = 120_000, signal } = options
+  if (typeof executable !== 'string' || executable === '' || !isAbsolute(executable)) throw new TypeError('executable must be an absolute path to a trusted Signet executable')
+  if (typeof workspace !== 'string' || workspace === '' || !isAbsolute(workspace)) throw new TypeError('workspace must be an absolute directory path')
+  positiveMilliseconds('timeoutMs', timeoutMs)
+  if (signal !== undefined && typeof signal?.aborted !== 'boolean') throw new TypeError('signal must be an AbortSignal')
+  if (signal?.aborted) throw abortReason(signal)
+  const canonicalExecutable = resolve(executable)
+  const canonicalWorkspace = resolve(workspace)
+  const planDirectory = await mkdtemp(join(tmpdir(), 'dsh-signet-setup-'))
+  const planPath = join(planDirectory, `plan-${randomUUID()}.json`)
+  try {
+    await writeFile(planPath, `${JSON.stringify(LOCAL_SETUP_PLAN)}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
+    await runSetupCommand(canonicalExecutable, canonicalWorkspace, planPath, timeoutMs, signal)
+    const configPath = join(canonicalWorkspace, 'agent.yaml')
+    const config = await readFile(configPath, 'utf8')
+    const ensured = /^auth:/mu.test(config)
+      ? config
+      : `${config.trimEnd()}\n\n# DSH A11y requires an authenticated loopback service.\nauth:\n  mode: team\n`
+    const updates = /^updates:/mu.test(ensured) ? ensured : `${ensured.trimEnd()}\nupdates:\n  auto_install: false\n`
+    await writeFile(configPath, updates, { encoding: 'utf8', mode: 0o600 })
+    return { workspace: canonicalWorkspace, initialized: true }
+  } finally {
+    await rm(planDirectory, { recursive: true, force: true })
+  }
+}
+
+function runSetupCommand(executable, workspace, planPath, timeoutMs, signal) {
+  return new Promise((resolveSetup, rejectSetup) => {
+    const child = spawn(executable, ['setup', '--path', workspace, '--file', planPath, '--skip-start'], {
+      env: { ...process.env, SIGNET_TELEMETRY_OPTOUT: '1' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    })
+    let output = ''
+    const append = chunk => { output = `${output}${chunk.toString('utf8')}`.slice(-32_000) }
+    child.stdout.on('data', append)
+    child.stderr.on('data', append)
+    let settled = false
+    const settle = (error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      if (error === undefined) resolveSetup()
+      else rejectSetup(error)
+    }
+    const onAbort = () => {
+      child.kill()
+      settle(new ManagedSignetError('setup-failed', 'Signet workspace initialization was cancelled.'))
+    }
+    const timer = setTimeout(() => {
+      child.kill()
+      settle(new ManagedSignetError('setup-failed', 'Signet workspace initialization did not finish in time.'))
+    }, timeoutMs)
+    signal?.addEventListener('abort', onAbort, { once: true })
+    child.once('error', error => settle(new ManagedSignetError('setup-failed', 'The verified Signet executable could not initialize the workspace.', { cause: error })))
+    child.once('exit', (code, terminationSignal) => {
+      if (code === 0) settle()
+      else settle(new ManagedSignetError('setup-failed', `Signet workspace initialization failed (${terminationSignal ?? `exit ${String(code)}`}): ${output.trim().slice(-2000)}`))
+    })
   })
 }
 
