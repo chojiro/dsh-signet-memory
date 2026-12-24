@@ -42,6 +42,43 @@ function booleanOption(value, name, fallback) {
   return value
 }
 
+function readCommonConfig(raw) {
+  const autoRecall = booleanOption(raw.autoRecall, 'autoRecall', false)
+  const allowWrites = booleanOption(raw.allowWrites, 'allowWrites', false)
+  const visibility = raw.visibility ?? 'private'
+  if (visibility !== 'private' && visibility !== 'global') throw new Error('visibility must be "private" or "global"')
+  const apiKeyEnv = stringOption(raw.apiKeyEnv, 'apiKeyEnv') ?? 'SIGNET_API_KEY'
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(apiKeyEnv)) throw new Error('apiKeyEnv must be an environment variable name')
+  const agentId = stringOption(raw.agentId, 'agentId') ?? 'deepseek-harness'
+  const project = stringOption(raw.project, 'project')
+  const projectFromWorkspace = booleanOption(raw.projectFromWorkspace, 'projectFromWorkspace', false)
+  const globalProject = stringOption(raw.globalProject, 'globalProject')
+  const scope = stringOption(raw.scope, 'scope')
+  const minScore = raw.minScore
+  if (minScore !== undefined && (typeof minScore !== 'number' || !Number.isFinite(minScore) || minScore < 0 || minScore > 1)) throw new RangeError('minScore must be from 0 through 1')
+  const legacyTimeoutMs = raw.timeoutMs === undefined ? undefined : integerOption(raw.timeoutMs, 'timeoutMs', 10000, 100, 120000)
+  const recallTimeoutMs = integerOption(raw.recallTimeoutMs, 'recallTimeoutMs', legacyTimeoutMs ?? 15000, 100, 120000)
+  const memoryTimeoutMs = integerOption(raw.memoryTimeoutMs, 'memoryTimeoutMs', legacyTimeoutMs ?? 30000, 100, 120000)
+  return {
+    agentId,
+    project,
+    projectFromWorkspace,
+    globalProject,
+    scope,
+    visibility,
+    autoRecall,
+    allowWrites,
+    requireConfirmation: booleanOption(raw.requireConfirmation, 'requireConfirmation', true),
+    recallTimeoutMs,
+    memoryTimeoutMs,
+    limit: integerOption(raw.limit, 'limit', 5, 1, 20),
+    maxChars: integerOption(raw.maxChars, 'maxChars', 8000, 100, 50000),
+    minScore,
+    apiKeyEnv,
+    sessionKeyPrefix: stringOption(raw.sessionKeyPrefix, 'sessionKeyPrefix') ?? 'dsh',
+  }
+}
+
 /**
  * Validate the bundle's config. No daemon URL means the adapter registers nothing.
  * @param raw - YAML-provided plugin config.
@@ -61,39 +98,17 @@ export function readConfig(raw) {
   if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('daemonUrl must use HTTP or HTTPS')
   if (url.username !== '' || url.password !== '' || url.search !== '' || url.hash !== '') throw new Error('daemonUrl must not contain credentials, a query, or a fragment')
   if (url.protocol === 'http:' && !LOOPBACK.has(url.hostname)) throw new Error('daemonUrl must use HTTPS unless it points to the local loopback interface')
-  const visibility = raw.visibility ?? 'private'
-  if (visibility !== 'private' && visibility !== 'global') throw new Error('visibility must be "private" or "global"')
-  const apiKeyEnv = stringOption(raw.apiKeyEnv, 'apiKeyEnv') ?? 'SIGNET_API_KEY'
-  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(apiKeyEnv)) throw new Error('apiKeyEnv must be an environment variable name')
-  const agentId = stringOption(raw.agentId, 'agentId') ?? 'deepseek-harness'
-  const project = stringOption(raw.project, 'project')
-  const projectFromWorkspace = booleanOption(raw.projectFromWorkspace, 'projectFromWorkspace', false)
-  const globalProject = stringOption(raw.globalProject, 'globalProject')
-  const scope = stringOption(raw.scope, 'scope')
-  const minScore = raw.minScore
-  if (minScore !== undefined && (typeof minScore !== 'number' || !Number.isFinite(minScore) || minScore < 0 || minScore > 1)) throw new RangeError('minScore must be from 0 through 1')
-  const legacyTimeoutMs = raw.timeoutMs === undefined ? undefined : integerOption(raw.timeoutMs, 'timeoutMs', 10000, 100, 120000)
-  const recallTimeoutMs = integerOption(raw.recallTimeoutMs, 'recallTimeoutMs', legacyTimeoutMs ?? 15000, 100, 120000)
-  const memoryTimeoutMs = integerOption(raw.memoryTimeoutMs, 'memoryTimeoutMs', legacyTimeoutMs ?? 30000, 100, 120000)
-  return {
-    daemonUrl: url.href.replace(/\/$/, ''),
-    agentId,
-    project,
-    projectFromWorkspace,
-    globalProject,
-    scope,
-    visibility,
-    autoRecall,
-    allowWrites,
-    requireConfirmation: booleanOption(raw.requireConfirmation, 'requireConfirmation', true),
-    recallTimeoutMs,
-    memoryTimeoutMs,
-    limit: integerOption(raw.limit, 'limit', 5, 1, 20),
-    maxChars: integerOption(raw.maxChars, 'maxChars', 8000, 100, 50000),
-    minScore,
-    apiKeyEnv,
-    sessionKeyPrefix: stringOption(raw.sessionKeyPrefix, 'sessionKeyPrefix') ?? 'dsh',
-  }
+  return { daemonUrl: url.href.replace(/\/$/, ''), ...readCommonConfig(raw) }
+}
+
+/**
+ * Validate settings for the DSH-managed Signet path, which has no configured daemon URL.
+ * @param raw - YAML-provided plugin config.
+ */
+export function readManagedConfig(raw) {
+  if (raw === undefined || raw === null) return readCommonConfig({})
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new TypeError('Signet memory config must be an object')
+  return readCommonConfig(raw)
 }
 
 /** A deterministic revision marker for recalled content. */

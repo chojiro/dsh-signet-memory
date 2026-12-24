@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Shared memory (Signet)",
-    "description": "Optionally recalls workspace-scoped and global memories from a Signet daemon you install and configure separately. Inert until configured.",
+    "description": "Optionally recalls workspace-scoped and global memories from a local Signet service. Offers explicit DSH-managed setup on Windows x64, or a labelled legacy external daemon. Inert until you configure or set it up.",
     "detail": "docs/DETAIL.md"
   }
 }

@@ -1,14 +1,20 @@
 # Shared memory (Signet)
 
-This optional plugin connects DSH to a Signet daemon that you install, configure, and secure separately. It is not a memory service and does not contain a database.
+This optional plugin connects DSH to a local Signet memory service. Without a `daemonUrl` it offers an explicit DSH-managed setup path that downloads and supervises a pinned Signet fork on Windows x64. A configured `daemonUrl` selects the legacy external mode for a daemon you install, configure, and secure separately. The plugin is not itself a memory service and does not contain a database.
 
-After installation, **Plugins → Shared memory (Signet) → Configure** opens the plugin's settings page. The page edits this profile's Host configuration, including the daemon URL, scope, recall and write switches, and separate recall and memory-write timeouts. Saving reloads the plugin; editing YAML is not required.
+After installation, **Plugins → Shared memory (Signet) → Configure** opens the plugin's settings page. With no daemon URL it shows **Local Signet memory**, the exact pinned service size, SHA-256, licence, source, workspace and component directory, and an explicit setup button. The page explains that memories are stored locally and that recalled memory text may be sent to the configured model provider when used. Only that action downloads the verified service into `$DSH_HOME/components`, initializes `$DSH_HOME/signet-memory/workspace` without starting a daemon, creates a scoped key during one supervised team-auth start, stores the raw key in DSH credentials under `DSH_SIGNET_API_KEY`, and starts the supervised loopback service. The key is not written to settings, managed state, logs, or the environment. A download or verification error leaves nothing installed or started.
+
+After the first successful start, the enabled state is kept in `$DSH_HOME/signet-memory/managed.json`. Later plugin loads start the service again automatically; disabling the plugin stops it but keeps the workspace and memories. A child exit is retried with a bounded backoff and then reported unavailable; a rejected key is reported misconfigured. **Set up again** repeats the explicit setup and reuses the verified executable and workspace. The page also edits the non-URL Host settings for scope, automatic recall, writes, confirmation, and the recall and memory-write timeouts. Those options remain stored in this profile, and saving reloads the plugin.
+
+Once `daemonUrl` is present, the page is labelled **External Signet daemon (legacy)** and edits this profile's Host configuration, including the external daemon URL. That mode is not used for fresh setup: DSH only contacts the separately operated daemon and does not download, start, or supervise it.
 
 ## You choose whether to use it
 
-Installing the bundle downloads only this adapter. With no `daemonUrl` in its config, it does nothing: it starts no process, opens no connection, and registers no tool or turn listener. Enabling automatic recall and memory writes are separate config choices.
+Installing the bundle downloads only this adapter. With no `daemonUrl` and before you choose managed setup, it starts no process, opens no connection, and registers no tool or turn listener. Choosing managed setup is explicit; the page discloses the exact service facts and the local/model-privacy effects before the action. Enabling automatic recall and memory writes are separate config choices.
 
-The adapter does not install Signet, run its installer, start its daemon, read its SQLite database, or copy its configuration. Use Signet's own installation and setup process first. A local service is normally configured explicitly in DSH, for example `http://127.0.0.1:3850`. Use HTTPS for a remote service. A bearer token, when needed, comes from an environment variable named by `apiKeyEnv`; it is never placed in the plugin configuration.
+The legacy external path does not install Signet, run its installer, start its daemon, read its SQLite database, or copy its configuration. Use Signet's own installation and setup process first. A local service is normally configured explicitly in DSH, for example `http://127.0.0.1:3850`. Use HTTPS for a remote service. A bearer token, when needed, comes from an environment variable named by `apiKeyEnv`; it is never placed in the plugin configuration.
+
+The managed path is currently Windows x64 only because the packaged manifest pins `signet-service-win32-x64.json`. It uses DSH's optional `subprocess` and `credentials` services; if they are unavailable, setup reports an error rather than using a shell, environment variable, or plaintext key file. Two owners sharing a DSH home coordinate through `$DSH_HOME/signet-memory/owner.json`, and a second owner reports unavailable. The service's own logs are not surfaced by the plugin.
 
 ## Recall
 
@@ -28,7 +34,7 @@ Recall reads use `recallTimeoutMs` (default 15000 ms), while memory writes use `
 
 ## Compatibility and operation
 
-The adapter uses supported Host extension points and no private DSH imports. It targets the HTTP API documented by Signet 1.0.x and can check basic readiness through `signet_status`. Automatic recall currently checks for external changes only on a later accepted step, not through a push subscription.
+The adapter uses supported Host extension points and no private DSH imports. It uses `ctx.subprocess` for supervised starts, the DSH credential service for the managed key, and the Connection route API for the setup page. It exposes managed state through `pluginManager.registerFeatureReadiness` when that API exists; the settings page also reads live state over its route and refreshes on `plugin-manager/changed` when available. It targets the HTTP API documented by Signet 1.0.x and can check basic readiness through `signet_status`. Automatic recall currently checks for external changes only on a later accepted step, not through a push subscription.
 
 This is a third-party adapter, not an official DeepSeek or Signet integration. Its title and icon identify compatibility without using either project's brand artwork.
 

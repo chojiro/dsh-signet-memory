@@ -1,8 +1,16 @@
 import { createHash, randomUUID } from 'node:crypto'
 import z from '@deepseek-ai/schemastery'
-import { digestContent, normalizeProjectPath, readConfig, SignetClient, SignetError } from './lib/signet.js'
+import { digestContent, normalizeProjectPath, readConfig, readManagedConfig, SignetClient, SignetError } from './lib/signet.js'
+import {
+  createManagedSignetController,
+  managedSignetClient,
+  readPinnedManagedSignetManifest,
+  resolveManagedDshHome,
+} from './lib/managed-service.js'
 
 const SOURCE = 'signet-memory'
+const PACKAGE_NAME = '@agent-interop/signet-memory'
+const MANAGED_ROUTE = '/api/signet-memory/managed'
 const MAX_CONTENT_CHARS = 800
 const states = new WeakMap()
 
@@ -10,7 +18,7 @@ export const name = SOURCE
 export const inject = ['tools']
 
 export const Config = z.object({
-  daemonUrl: z.string().description('Signet daemon URL. The adapter stays inert until this is set.'),
+  daemonUrl: z.string().description('Legacy external mode: URL of a separately operated Signet daemon. Leave unset to use the explicit DSH-managed setup path.'),
   agentId: z.string().default('deepseek-harness').description('Shared Signet agent ID.'),
   project: z.string().description('Fallback project, or the fixed project when projectFromWorkspace is false.'),
   projectFromWorkspace: z.boolean().default(false).description('Derive the Signet project from each session working directory.'),
@@ -26,7 +34,7 @@ export const Config = z.object({
   limit: z.number().step(1).min(1).max(20).default(5).description('Most memories considered per new user turn.'),
   maxChars: z.number().step(1).min(100).max(50000).default(8000).description('Largest injected memory block, in characters.'),
   minScore: z.number().min(0).max(1).description('Optional minimum Signet recall score.'),
-  apiKeyEnv: z.string().default('SIGNET_API_KEY').description('Environment variable holding a Signet bearer token.'),
+  apiKeyEnv: z.string().default('SIGNET_API_KEY').description('Legacy external mode: environment variable holding a Signet bearer token.'),
   sessionKeyPrefix: z.string().default('dsh').description('Prefix for Signet session de-duplication keys.'),
 })
 
@@ -173,10 +181,11 @@ function output(description) {
   }
 }
 
-function activeTool(ctx, definition) {
+function activeTool(ctx, definition, disposers) {
   const tools = ctx.tools ?? ctx.get?.('tools')
   if (tools === undefined) return
-  tools.register(definition)
+  const dispose = tools.register(definition)
+  if (typeof dispose === 'function') disposers.push(dispose)
 }
 
 async function confirmed(ctx, config, exec, toolName, summary) {
@@ -193,39 +202,11 @@ async function confirmed(ctx, config, exec, toolName, summary) {
   if (outcome !== 'allowed-once') throw new Error('The Signet write was not approved.')
 }
 
-/**
- * Register the optional Signet adapter for this plugin lifetime.
- * With no configured daemon URL, no listeners or tools are installed.
- */
-export function apply(ctx, rawConfig) {
-  const config = readConfig(rawConfig)
-  const client = config === undefined ? undefined : new SignetClient(config)
-  const readiness = ctx.get?.('pluginManager')?.registerFeatureReadiness?.('@agent-interop/signet-memory', config === undefined ? 'needs-setup' : 'starting')
-  if (readiness !== undefined) {
-    ctx.effect(() => {
-      let stopped = false
-      const timer = config === undefined ? undefined : setInterval(() => { void check() }, 60_000)
-      const check = async () => {
-        if (stopped || config === undefined) return
-        try {
-          await client.recall('dsh-memory-readiness-check', 'dsh:readiness', AbortSignal.timeout(config.recallTimeoutMs))
-          if (!stopped) readiness.update('ready')
-        } catch (error) {
-          if (!stopped) readiness.update(error?.status === 401 || error?.status === 403 ? 'misconfigured' : 'unavailable')
-        }
-      }
-      if (config !== undefined) void check()
-      return () => {
-        stopped = true
-        if (timer !== undefined) clearInterval(timer)
-        readiness.dispose()
-      }
-    }, 'signet-memory: readiness')
-  }
-  if (config === undefined) return
-  if (client === undefined) return
+function activateMemoryAdapter(ctx, config, client) {
+  const disposers = []
+  const tool = definition => activeTool(ctx, definition, disposers)
 
-  activeTool(ctx, {
+  tool({
     name: 'signet_status',
     description: 'Check whether the configured Signet daemon is ready. This only contacts the configured service; it does not install or start Signet.',
     parameters: { type: 'object', properties: {}, additionalProperties: false },
@@ -237,7 +218,7 @@ export function apply(ctx, rawConfig) {
     },
   })
 
-  activeTool(ctx, {
+  tool({
     name: 'signet_search',
     description: 'Search the configured Signet store for current canonical memories with their IDs. Results are limited to the current session workspace and optional global project.',
     parameters: {
@@ -268,7 +249,7 @@ export function apply(ctx, rawConfig) {
   })
 
   if (config.autoRecall) {
-    ctx.on('agent/pre-step', async (payload, next) => {
+    const dispose = ctx.on('agent/pre-step', async (payload, next) => {
       const decision = await next()
       if (decision.kind === 'reject' || payload.signal.aborted) return decision
       try {
@@ -335,11 +316,12 @@ export function apply(ctx, rawConfig) {
         return decision
       }
     }, { prepend: true })
+    if (typeof dispose === 'function') disposers.push(dispose)
   }
 
-  if (!config.allowWrites) return
+  if (config.allowWrites) {
 
-  activeTool(ctx, {
+  tool({
     name: 'signet_remember',
     description: 'Ask the configured Signet daemon to store one new memory. This is an explicit write and may require user confirmation.',
     parameters: {
@@ -375,7 +357,7 @@ export function apply(ctx, rawConfig) {
     },
   })
 
-  activeTool(ctx, {
+  tool({
     name: 'signet_supersede',
     description: 'Ask the configured Signet daemon to replace one memory with new content while keeping its history. This is an explicit write and may require user confirmation.',
     parameters: {
@@ -424,4 +406,185 @@ export function apply(ctx, rawConfig) {
       return { id: result?.id ?? null, superseded: result?.superseded ?? null, obsoleteId: args.id, message: 'The previous memory is obsolete; do not rely on earlier text from it.' }
     },
   })
+  }
+
+  return async () => {
+    for (const dispose of disposers.splice(0).reverse()) {
+      try {
+        await dispose()
+      } catch (error) {
+        console.warn('signet-memory: could not remove a memory registration:', error)
+      }
+    }
+  }
+}
+
+function jsonResponse(status, body) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+  })
+}
+
+function applyExternal(ctx, config) {
+  const client = new SignetClient(config)
+  const readiness = ctx.get?.('pluginManager')?.registerFeatureReadiness?.(PACKAGE_NAME, 'starting')
+  if (readiness !== undefined) {
+    ctx.effect(() => {
+      let stopped = false
+      const timer = setInterval(() => { void check() }, 60_000)
+      const check = async () => {
+        if (stopped) return
+        try {
+          await client.recall('dsh-memory-readiness-check', 'dsh:readiness', AbortSignal.timeout(config.recallTimeoutMs))
+          if (!stopped) readiness.update('ready')
+        } catch (error) {
+          if (!stopped) readiness.update(error?.status === 401 || error?.status === 403 ? 'misconfigured' : 'unavailable')
+        }
+      }
+      void check()
+      return () => {
+        stopped = true
+        clearInterval(timer)
+        readiness.dispose()
+      }
+    }, 'signet-memory: readiness')
+  }
+  void activateMemoryAdapter(ctx, config, client)
+}
+
+function applyManaged(ctx, rawConfig) {
+  const config = readManagedConfig(rawConfig)
+  const manifest = readPinnedManagedSignetManifest()
+  const dshHome = resolveManagedDshHome()
+  let readiness
+  try {
+    const manager = ctx.get?.('pluginManager')
+    if (typeof manager?.registerFeatureReadiness === 'function') {
+      readiness = manager.registerFeatureReadiness(PACKAGE_NAME, 'needs-setup')
+    }
+  } catch (error) {
+    console.warn('signet-memory could not register feature readiness:', error)
+  }
+  if (readiness !== undefined && typeof ctx.effect === 'function') {
+    ctx.effect(() => () => {
+      try {
+        readiness.dispose()
+      } catch (error) {
+        console.warn('signet-memory could not dispose feature readiness:', error)
+      }
+    }, 'signet-memory: readiness')
+  }
+  if (typeof ctx.effect !== 'function') return
+
+  let controller
+  let activated = false
+  let deactivate
+  let stopped = false
+  const updateReadiness = next => {
+    try {
+      readiness?.update(next)
+    } catch (error) {
+      console.warn('signet-memory could not update feature readiness:', error)
+    }
+  }
+  const activate = () => {
+    if (activated || stopped || controller === undefined) return
+    deactivate = activateMemoryAdapter(ctx, config, managedSignetClient(controller))
+    activated = true
+  }
+  try {
+    controller = createManagedSignetController({
+      dshHome,
+      settings: config,
+      manifest,
+      getSubprocess: () => ctx.get?.('subprocess'),
+      getCredentials: () => ctx.get?.('credentials'),
+      onReadiness: updateReadiness,
+      onReady: activate,
+      log: (...args) => console.warn(...args),
+    })
+  } catch (error) {
+    console.warn('signet-memory managed setup is unavailable:', error)
+    updateReadiness('misconfigured')
+    return
+  }
+
+  ctx.effect(() => {
+    let routeDisposer
+    const connection = ctx.get?.('connection')
+    if (typeof connection?.fetch?.register === 'function') {
+      try {
+        routeDisposer = connection.fetch.register({
+          path: MANAGED_ROUTE,
+          methods: ['GET', 'POST'],
+          requestBody: 'buffered',
+          fetch: async request => {
+            try {
+              if (request.method === 'GET') return jsonResponse(200, controller.snapshot())
+              if (request.method === 'POST') {
+                let body
+                try {
+                  body = await request.json()
+                } catch {
+                  body = undefined
+                }
+                if (body?.confirm !== true) {
+                  return jsonResponse(400, { error: 'Confirm the Signet download and setup before continuing.' })
+                }
+                if (controller.snapshot().state === 'ready') return jsonResponse(200, controller.snapshot())
+                void controller.setup()
+                return jsonResponse(202, { accepted: true, ...controller.snapshot() })
+              }
+              return jsonResponse(405, { error: 'Method not allowed.' })
+            } catch (error) {
+              return jsonResponse(500, { error: error instanceof Error ? error.message : String(error) })
+            }
+          },
+        })
+      } catch (error) {
+        console.warn('signet-memory could not register the managed setup route:', error)
+      }
+    }
+    void controller.init()
+    return async () => {
+      stopped = true
+      if (deactivate !== undefined) {
+        try {
+          await deactivate()
+        } catch (error) {
+          console.warn('signet-memory could not remove the managed memory adapter:', error)
+        }
+        deactivate = undefined
+      }
+      if (typeof routeDisposer === 'function') {
+        try {
+          await routeDisposer()
+        } catch (error) {
+          console.warn('signet-memory could not remove the managed setup route:', error)
+        }
+      }
+      await controller.stop()
+    }
+  }, 'signet-memory: managed lifecycle')
+}
+
+/**
+ * Register the optional Signet adapter for this plugin lifetime.
+ * An explicit daemonUrl selects the legacy external mode. Without it, the plugin exposes an on-demand
+ * managed setup path and stays inert until the user confirms setup.
+ */
+export function apply(ctx, rawConfig) {
+  const raw = rawConfig
+  const externalRequested = raw !== null && typeof raw === 'object' && !Array.isArray(raw)
+    && raw.daemonUrl !== undefined && raw.daemonUrl !== null
+    && !(typeof raw.daemonUrl === 'string' && raw.daemonUrl.trim() === '')
+  if (externalRequested) {
+    const config = readConfig(rawConfig)
+    if (config !== undefined) {
+      applyExternal(ctx, config)
+      return
+    }
+  }
+  applyManaged(ctx, rawConfig)
 }
