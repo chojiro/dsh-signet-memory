@@ -21,6 +21,9 @@
   "dependencies": {
     "@deepseek-ai/schemastery": "^3.20.1"
   },
+  "bundleDependencies": [
+    "@deepseek-ai/schemastery"
+  ],
   "bin": {
     "signet-memory-import": "./bin/import-codex-memory.mjs"
   },
