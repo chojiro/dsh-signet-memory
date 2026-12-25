@@ -1,12 +1,12 @@
 # DSH Signet memory
 
-An optional, opt-in [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) adapter for a separately operated [Signet](https://github.com/Signet-AI/signetai) daemon.
+An optional, opt-in [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) adapter for a local [Signet](https://github.com/Signet-AI/signetai) memory service. It can set up and supervise a pinned DSH-managed Signet service on Windows x64, or connect to a separately operated legacy daemon.
 
-The repository contains `@agent-interop/signet-memory`. It is not installed or enabled by default. Its optional catalog source is `https://chojiro.github.io/dsh-plugin-index/index.json`; browsing the catalog downloads nothing, and installation requires choosing a version and confirming its exact Git source. With no configured daemon URL, the installed adapter performs no network request and registers no tool or listener. It never installs or starts Signet. An unreleased host-only module for a future DSH-managed path is not loaded by the plugin; see the [package documentation](packages/signet-memory/README.md#unreleased-managed-service-path).
+The repository contains `@agent-interop/signet-memory`. It is not installed or enabled by default. Its optional catalog source is `https://chojiro.github.io/dsh-plugin-index/index.json`; browsing the catalog downloads nothing, and installation requires choosing a version and confirming its exact Git source. A fresh installation or enable is inert: it downloads nothing, starts no service, and registers no tool or listener. When no `daemonUrl` is configured, the plugin settings page offers an explicit **Local Signet memory** setup button. Only after choosing it does DSH download and verify the pinned service, initialize a workspace under `$DSH_HOME`, store a scoped key in DSH credentials, and supervise the loopback service. Errors, status, workspace, and data retention are described in the [package documentation](packages/signet-memory/README.md#managed-signet-setup-windows-x64).
 
-The adapter can scope automatic recall to each DSH session's workspace, merge in an optional global project, search canonical memories by ID, and remember or supersede entries with approval. It also includes an opt-in, dry-run-first importer for existing Codex memory summaries.
+The adapter can scope automatic recall to each DSH session's workspace, merge in an optional global project, search canonical memories by ID, and remember or supersede entries with approval. It also includes an opt-in, dry-run-first importer for existing Codex memory summaries. A configured `daemonUrl` selects the explicitly labelled legacy external mode and is not used for fresh managed setup.
 
-## Enable on Windows
+## Legacy external daemon mode (Windows)
 
 These steps assume a current DSH Web UI is running. The plugin UI steps are the same on macOS and Linux; only the Signet install commands and user-profile paths differ.
 
@@ -21,8 +21,8 @@ These steps assume a current DSH Web UI is running. The plugin UI steps are the 
 2. In DSH open **Plugins**, enable **Custom plugin indexes** under experimental plugins, then open **Discover → Add index source** and add:
    `https://chojiro.github.io/dsh-plugin-index/index.json`
 3. Choose **Shared memory (Signet)**, confirm the Git source and install version `0.2.0`.
-4. Open **Plugins → Shared memory (Signet)**, choose **Configure** on the `signet-memory` row, and save at least:
-   - Daemon URL: `http://127.0.0.1:3850`
+4. Open **Plugins → Shared memory (Signet)**, choose **Configure** on the `signet-memory` row. This page is labelled **External Signet daemon (legacy)** once the daemon URL is present, and save at least:
+   - External Signet daemon URL: `http://127.0.0.1:3850`
    - Agent ID: `deepseek-harness`
    - Use the current workspace as the Signet project: on
    - Global project: `dsh-global`
