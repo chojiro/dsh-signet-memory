@@ -5,6 +5,10 @@ export const MAX_MEMORY_CHARS = 800
 
 const GLOBAL_SECTIONS = new Set(['User Profile', 'User preferences', 'General Tips'])
 
+function isWorkspacePath(value) {
+  return /^(?:[A-Za-z]:[\\/]|\\\\|\/\/|\/)/.test(value.trim())
+}
+
 function paragraphBlocks(lines) {
   const blocks = []
   let current = []
@@ -54,11 +58,11 @@ export function parseCodexMemorySummary(markdown) {
   const global = []
   const workspaces = []
   let heading = ''
-  let workspace = ''
+  let workspace
   let buffer = []
 
   const flush = () => {
-    if (heading === "What's in Memory" && workspace !== '') {
+    if (heading === "What's in Memory") {
       const project = normalizeProjectPath(workspace)
       for (const content of bulletBlocks(buffer)) workspaces.push({ project, content })
     } else if (GLOBAL_SECTIONS.has(heading)) {
@@ -73,14 +77,16 @@ export function parseCodexMemorySummary(markdown) {
     if (section !== null) {
       flush()
       heading = section[1].trim()
-      workspace = ''
+      workspace = undefined
       continue
     }
     if (heading === "What's in Memory") {
-      const entry = /^### (?!#)(.+?)\s*$/.exec(line)
+      const entry = /^(#{3,4})[ \t]+(.+?)\s*$/.exec(line)
       if (entry !== null) {
         flush()
-        workspace = entry[1].trim()
+        const text = entry[2].trim()
+        if (isWorkspacePath(text)) workspace = text
+        else if (entry[1].length === 3) workspace = undefined
         continue
       }
     }

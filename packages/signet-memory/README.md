@@ -41,6 +41,12 @@ node bin/import-codex-memory.mjs --global-project dsh-global --daemon-url http:/
 node bin/import-codex-memory.mjs --global-project dsh-global --daemon-url http://127.0.0.1:3850 --apply
 ```
 
+The importer recognizes both current workspace headings and workspaces grouped under `Older Memory Topics`, and assigns every entry to the actual absolute workspace path recorded in its heading. It preserves the summary text; group labels and dates are never used as project names. Entries beneath an unrecognized group heading are reported as skipped until a workspace heading appears.
+
+To recall workspace-imported memories, enable **Use the current workspace as the Signet project** in the plugin settings. If you import global sections with `--global-project`, set **Global project** to the same value. Imported entries are canonical memories, not synchronized copies of Signet's raw memory artifacts.
+
+Applying the import again is idempotent. Entries previously imported under the incorrect `Older Memory Topics` project by older importer versions have different keys and must be removed separately if they exist.
+
 It does not edit Codex files or continuously synchronize native Codex memories.
 
 ## Test
