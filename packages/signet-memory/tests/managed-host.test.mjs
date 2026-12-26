@@ -150,7 +150,7 @@ test('managed host route exposes exact service facts and requires explicit confi
       assert.equal(fetchCalls, 0)
       assert.equal(spawnCalls, 0)
       assert.equal(host.state.tools.size, 0)
-      assert.equal(host.state.listeners.size, 0)
+      assert.equal(host.state.listeners.has('agent/pre-step'), false)
 
       const confirmed = await host.state.route.fetch(new Request(`http://localhost${ROUTE}`, {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ confirm: true }),
@@ -163,7 +163,7 @@ test('managed host route exposes exact service facts and requires explicit confi
       assert.match(failed.error, /could not be downloaded and verified/)
       assert.match(failed.error, /Nothing was installed or started/)
       assert.equal(host.state.tools.size, 0)
-      assert.equal(host.state.listeners.size, 0)
+      assert.equal(host.state.listeners.has('agent/pre-step'), false)
       assert.equal(fetchCalls, 1)
       assert.equal(spawnCalls, 0)
       assert.equal(host.state.readinessHistory.includes('starting'), true)

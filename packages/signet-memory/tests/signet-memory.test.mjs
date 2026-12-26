@@ -11,11 +11,13 @@ test('declares the tools service dependency', () => {
   assert.deepEqual(inject, ['tools'])
 })
 
-test('host config schema exposes the default timeouts', () => {
+test('host config schema exposes volatile defaults for DSH settings forms', () => {
   const config = new Config({})
-  assert.equal(config.recallTimeoutMs, 15000)
-  assert.equal(config.memoryTimeoutMs, 30000)
-  assert.equal(config.projectFromWorkspace, false)
+  assert.equal(typeof config.recallTimeoutMs.get, 'function')
+  assert.equal(config.recallTimeoutMs.get(), 15000)
+  assert.equal(config.memoryTimeoutMs.get(), 30000)
+  assert.equal(config.projectFromWorkspace.get(), false)
+  for (const field of Object.values(config)) assert.equal(typeof field.get, 'function')
 })
 
 function user(text) {
@@ -66,6 +68,59 @@ test('config is inert without a daemon URL and rejects unsafe endpoints', () => 
   const legacyTimeout = readConfig({ daemonUrl: 'http://127.0.0.1:3850', timeoutMs: 5000 })
   assert.equal(legacyTimeout.recallTimeoutMs, 5000)
   assert.equal(legacyTimeout.memoryTimeoutMs, 5000)
+})
+
+test('volatile config changes apply to the running plugin without a remount', async () => {
+  const write = Symbol.for('cosmokit.volatile.write')
+  const config = new Config({ daemonUrl: 'http://127.0.0.1:3850' })
+  const listeners = new Map()
+  const tools = new Map()
+  const cleanups = []
+  const ctx = {
+    on(event, listener) {
+      const set = listeners.get(event) ?? new Set()
+      set.add(listener)
+      listeners.set(event, set)
+      return () => set.delete(listener)
+    },
+    tools: {
+      register(definition) {
+        tools.set(definition.name, definition)
+        return () => tools.delete(definition.name)
+      },
+    },
+    get() { return undefined },
+    effect(create) { cleanups.push(create()) },
+  }
+  globalThis.fetch = async () => response({ results: [] })
+  const waitFor = async check => {
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      if (check()) return
+      await new Promise(resolveWait => setTimeout(resolveWait, 5))
+    }
+    throw new Error('Volatile config update did not settle')
+  }
+  try {
+    apply(ctx, config)
+    assert.deepEqual([...tools.keys()].sort(), ['signet_search', 'signet_status'])
+    assert.equal(listeners.get('agent/pre-step')?.size ?? 0, 0)
+
+    config.autoRecall[write](true)
+    config.allowWrites[write](true)
+    for (const listener of listeners.get('loader/volatile-update')) listener()
+    await waitFor(() => listeners.get('agent/pre-step')?.size === 1
+      && tools.has('signet_remember') && tools.has('signet_supersede'))
+    assert.deepEqual([...tools.keys()].sort(), ['signet_remember', 'signet_search', 'signet_status', 'signet_supersede'])
+
+    config.autoRecall[write](false)
+    config.allowWrites[write](false)
+    for (const listener of listeners.get('loader/volatile-update')) listener()
+    await waitFor(() => (listeners.get('agent/pre-step')?.size ?? 0) === 0 && tools.size === 2)
+  } finally {
+    globalThis.fetch = ORIGINAL_FETCH
+    for (const cleanup of cleanups.splice(0)) await cleanup()
+  }
+  assert.equal(tools.size, 0)
 })
 
 test('no config registers no tools or listeners and performs no request', () => {

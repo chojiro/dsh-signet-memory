@@ -20,7 +20,7 @@ These steps assume a current DSH Web UI is running. The plugin UI steps are the 
    In Signet onboarding, choose a model later if you do not have one; saving and recalling memories still works. Choose an embedding provider rather than keyword-only search if you want broad semantic recall. The local daemon is normally at `http://127.0.0.1:3850`.
 2. In DSH open **Plugins**, enable **Custom plugin indexes** under experimental plugins, then open **Discover → Add index source** and add:
    `https://chojiro.github.io/dsh-plugin-index/index.json`
-3. Choose **Shared memory (Signet)**, confirm the Git source and install version `0.2.0`.
+3. Choose **Shared memory (Signet)**, confirm the Git source and install the version shown in Discover.
 4. Open **Plugins → Shared memory (Signet)**, choose **Configure** on the `signet-memory` row. This page is labelled **External Signet daemon (legacy)** once the daemon URL is present, and save at least:
    - External Signet daemon URL: `http://127.0.0.1:3850`
    - Agent ID: `deepseek-harness`

@@ -42,7 +42,19 @@ function booleanOption(value, name, fallback) {
   return value
 }
 
+function liveValue(value) {
+  return value !== null && typeof value === 'object' && typeof value.get === 'function' ? value.get() : value
+}
+
+function plainConfig(raw) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return raw
+  const plain = {}
+  for (const key of Object.keys(raw)) plain[key] = liveValue(raw[key])
+  return plain
+}
+
 function readCommonConfig(raw) {
+  raw = plainConfig(raw)
   const autoRecall = booleanOption(raw.autoRecall, 'autoRecall', false)
   const allowWrites = booleanOption(raw.allowWrites, 'allowWrites', false)
   const visibility = raw.visibility ?? 'private'
@@ -86,6 +98,7 @@ function readCommonConfig(raw) {
 export function readConfig(raw) {
   if (raw === undefined || raw === null) return undefined
   if (typeof raw !== 'object' || Array.isArray(raw)) throw new TypeError('Signet memory config must be an object')
+  raw = plainConfig(raw)
   const autoRecall = booleanOption(raw.autoRecall, 'autoRecall', false)
   const allowWrites = booleanOption(raw.allowWrites, 'allowWrites', false)
   const urlText = stringOption(raw.daemonUrl, 'daemonUrl')
@@ -106,6 +119,7 @@ export function readConfig(raw) {
  * @param raw - YAML-provided plugin config.
  */
 export function readManagedConfig(raw) {
+  raw = plainConfig(raw)
   if (raw === undefined || raw === null) return readCommonConfig({})
   if (typeof raw !== 'object' || Array.isArray(raw)) throw new TypeError('Signet memory config must be an object')
   return readCommonConfig(raw)

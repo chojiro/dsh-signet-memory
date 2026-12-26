@@ -62,10 +62,10 @@ window.__ModuleLoader__.load({
       }
       : field)
     const ACTIVITY_TEXT = {
-      downloading: 'Downloading the Signet service and verifying its size and SHA-256…',
-      initializing: 'Initializing the dedicated local Signet workspace…',
-      bootstrapping: 'Creating the scoped Signet access key…',
-      starting: 'Starting Signet and checking its authenticated readiness…',
+      downloading: 'Downloading and verifying Signet…',
+      initializing: 'Preparing the memory workspace…',
+      bootstrapping: 'Creating the access key…',
+      starting: 'Starting Signet…',
     }
 
     function messageOf(error) {
@@ -177,7 +177,7 @@ window.__ModuleLoader__.load({
         try {
           const saved = await form.mutate(ops, state.revision)
           setMessage(saved
-            ? { role: 'status', text: 'Saved. The plugin reloads with these settings.' }
+            ? { role: 'status', text: 'Saved.' }
             : { role: 'alert', text: 'The settings were not accepted. Check the values and the profile permissions.' })
         } catch (error) {
           setMessage({ role: 'alert', text: messageOf(error) })
@@ -205,38 +205,34 @@ window.__ModuleLoader__.load({
 
     function ManifestFacts({ manifest, workspace, componentDirectory }) {
       return h('section', { className: 'signet-settings-section', 'aria-label': 'Pinned Signet service' },
-        h('h4', null, 'Pinned Signet service'),
-        h('dl', { className: 'signet-settings-facts' },
-          h('dt', null, 'Service'),
-          h('dd', null, `Signet ${manifest.version} — DSH A11y fork`),
-          h('dt', null, 'Size'),
-          h('dd', null, `${manifest.size} bytes`),
-          h('dt', null, 'SHA-256'),
-          h('dd', null, h('code', { className: 'signet-settings-code' }, manifest.sha256)),
-          h('dt', null, 'Licence'),
-          h('dd', null, manifest.license),
-          h('dt', null, 'Source'),
-          h('dd', null, h('a', { href: manifest.source, target: '_blank', rel: 'noreferrer' }, manifest.source)),
-          h('dt', null, 'Release file'),
-          h('dd', null, h('code', { className: 'signet-settings-code' }, manifest.url)),
-          h('dt', null, 'Managed workspace'),
-          h('dd', null, h('code', { className: 'signet-settings-code' }, workspace)),
-          h('dt', null, 'Managed service files'),
-          h('dd', null, h('code', { className: 'signet-settings-code' }, componentDirectory)),
+        h('details', { className: 'signet-settings-details' },
+          h('summary', null, `Technical details — Signet ${manifest.version}`),
+          h('div', { className: 'signet-settings-details-body' },
+            h('dl', { className: 'signet-settings-facts' },
+              h('dt', null, 'Service'),
+              h('dd', null, `Signet ${manifest.version} — DSH A11y fork`),
+              h('dt', null, 'Size'),
+              h('dd', null, `${manifest.size} bytes`),
+              h('dt', null, 'SHA-256'),
+              h('dd', null, h('code', { className: 'signet-settings-code' }, manifest.sha256)),
+              h('dt', null, 'Licence'),
+              h('dd', null, manifest.license),
+              h('dt', null, 'Source'),
+              h('dd', null, h('a', { href: manifest.source, target: '_blank', rel: 'noreferrer' }, manifest.source)),
+              h('dt', null, 'Release file'),
+              h('dd', null, h('code', { className: 'signet-settings-code' }, manifest.url)),
+              h('dt', null, 'Memory workspace'),
+              h('dd', null, h('code', { className: 'signet-settings-code' }, workspace)),
+              h('dt', null, 'Service files'),
+              h('dd', null, h('code', { className: 'signet-settings-code' }, componentDirectory)),
+            )),
         ),
       )
     }
 
     function PrivacyDisclosure() {
-      return h('section', { className: 'signet-settings-section', 'aria-label': 'Local storage and model use' },
-        h('h4', null, 'Local storage and model privacy'),
-        h('ul', { className: 'signet-settings-list' },
-          h('li', null, 'Signet stores memories in a dedicated workspace on this computer. Disabling the plugin or quitting DSH stops the service but keeps the workspace so memories survive for the next start.'),
-          h('li', null, 'When memory is used, DSH adds relevant memory text to your model requests. That content may therefore be sent to the model provider you configured in DSH and handled under that provider\'s terms.'),
-          h('li', null, 'The managed Signet service listens only on the loopback address 127.0.0.1. DSH downloads the pinned service from GitHub, verifies its exact size and SHA-256, creates a scoped access key stored in DSH credentials, and starts it while this plugin is enabled.'),
-          h('li', null, 'No Signet file is downloaded, no workspace is created, and no service is started until you choose the setup button below.'),
-        ),
-      )
+      return h('p', { className: 'signet-settings-note' },
+        'Memories are stored on this computer. When DSH uses memory, relevant text is sent to your model provider. The service listens only on 127.0.0.1.')
     }
 
     function ManagedSetup({ form, state, subscribe }) {
@@ -284,6 +280,10 @@ window.__ModuleLoader__.load({
         if (data.state === 'ready' || data.state === 'unavailable' || data.state === 'misconfigured') setWaiting(false)
       }, [waiting, data])
 
+      React.useEffect(() => {
+        if (data !== null && state?.revision !== undefined) void refresh()
+      }, [state?.revision])
+
       async function startSetup() {
         if (busy || waiting) return
         setBusy(true)
@@ -326,24 +326,21 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'signet-settings' },
         h('style', null, STYLE),
         h('h3', null, 'Local Signet memory'),
-        h('p', { className: 'signet-settings-note' },
-          'DSH can download the pinned Signet service, initialize a dedicated memory workspace here, and start and supervise it while this plugin is enabled.'),
         loadError && h('p', { className: 'signet-settings-error', role: 'alert' }, 'Could not read the Signet setup status: ' + loadError),
         !data.loaded && h('p', { role: 'status' }, 'Checking managed Signet setup…'),
         data.loaded && data.state === 'disabled' && h('p', { role: 'status' },
-          'Managed Signet is not set up. Nothing has been downloaded or started.'),
+          'Not set up. Nothing has been downloaded or started.'),
         data.loaded && data.state === 'starting' && h(React.Fragment, null,
           h('p', { role: 'status', 'aria-live': 'polite' }, ACTIVITY_TEXT[data.activity] ?? 'Starting Signet…'),
           data.error && h('p', { className: 'signet-settings-error', role: 'alert' }, data.error)),
         data.loaded && data.state === 'ready' && h('p', { role: 'status', 'aria-live': 'polite' },
-          'Local Signet memory is ready.'),
+          'Signet memory is ready.'),
         data.loaded && (data.state === 'unavailable' || data.state === 'misconfigured') && h('p', { className: 'signet-settings-error', role: 'alert' },
           data.error ?? (data.state === 'misconfigured'
             ? 'Managed Signet is misconfigured. Choose Set up again to repair it.'
             : 'Managed Signet is unavailable. Choose Set up again to retry.')),
         unsupported && h('p', { className: 'signet-settings-error', role: 'alert' },
           'Managed Signet setup is available only on Windows x64. The legacy external daemon mode remains available for other platforms.'),
-        h(ManifestFacts, { manifest: data.manifest, workspace: data.workspace, componentDirectory: data.componentDirectory }),
         h(PrivacyDisclosure),
         h('div', { className: 'signet-settings-actions' },
           data.state !== 'ready' && h('button', {
@@ -355,14 +352,14 @@ window.__ModuleLoader__.load({
         ),
         notice && h('p', { className: 'signet-settings-error', role: 'alert' }, notice.text),
         state?.status === 'ready'
-          ? h('details', { className: 'signet-settings-details' },
-            h('summary', null, 'Memory options'),
-            h('div', { className: 'signet-settings-details-body' },
-              h('p', { className: 'signet-settings-hint' },
-                'These options are stored in this DSH profile. Changing the agent ID after managed setup requires choosing Set up again.'),
-              h(SettingsEditor, { form, state, fields: MANAGED_FIELDS })))
+          ? h('section', { className: 'signet-settings-section', 'aria-label': 'Memory options' },
+            h('h4', null, 'Memory options'),
+            h('p', { className: 'signet-settings-hint' },
+              'Changing the agent ID after setup requires choosing Set up again.'),
+            h(SettingsEditor, { form, state, fields: MANAGED_FIELDS }))
           : h('p', { className: 'signet-settings-hint' },
-            'Memory options will become available when the profile settings finish loading. Setup is still available above.'),
+            !state || state.status === 'loading' ? 'Loading memory options…' : 'Memory options are unavailable in this profile.'),
+        h(ManifestFacts, { manifest: data.manifest, workspace: data.workspace, componentDirectory: data.componentDirectory }),
       )
     }
 
